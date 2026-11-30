@@ -10,19 +10,27 @@ use crate::provider::Provider;
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     hotkey: String,
-    transcription: Option<Transcription>,
+    #[serde(default)]
+    transcription: Transcription,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Transcription {
-    active: String,
-    providers: BTreeMap<String, serde_json::Value>,
+#[derive(Default, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Transcription {
+    Named {
+        active: String,
+        providers: BTreeMap<String, serde_json::Value>,
+    },
+    Disabled(()),
+    #[default]
+    #[serde(skip)]
+    BuiltIn,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum PluginConfig {
+    Xfyun {},
     Http {
         url: String,
         token_env: Option<String>,
@@ -52,13 +60,18 @@ impl Config {
             .parse()
             .map_err(|e| anyhow::anyhow!("无效快捷键: {e}"))?;
         let provider = match config.transcription {
-            Some(mut settings) => {
-                let value = settings
-                    .providers
-                    .remove(&settings.active)
-                    .with_context(|| format!("未定义语音插件 {:?}", settings.active))?;
+            Transcription::BuiltIn => Some(Provider::Xfyun),
+            Transcription::Disabled(()) => None,
+            Transcription::Named {
+                active,
+                mut providers,
+            } => {
+                let value = providers
+                    .remove(&active)
+                    .with_context(|| format!("未定义语音插件 {active:?}"))?;
                 let spec = serde_json::from_value(value).context("当前语音插件配置无效")?;
                 Some(match spec {
+                    PluginConfig::Xfyun {} => Provider::Xfyun,
                     PluginConfig::Http { url, token_env } => {
                         let url = reqwest::Url::parse(&url).context("识别服务 URL 无效")?;
                         ensure!(
@@ -84,7 +97,6 @@ impl Config {
                     }
                 })
             }
-            None => None,
         };
         Ok(Self { hotkey, provider })
     }
@@ -94,8 +106,17 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
-    fn no_default_model_or_service() {
-        assert!(Config::parse(br#"{"hotkey":"Ctrl+Shift+Space"}"#)
+    fn xfyun_is_default_and_record_only_remains_explicit() {
+        for json in [
+            r#"{"hotkey":"Ctrl+Shift+Space"}"#,
+            r#"{"hotkey":"F8","transcription":{"active":"cloud","providers":{"cloud":{"type":"xfyun"}}}}"#,
+        ] {
+            assert!(matches!(
+                Config::parse(json.as_bytes()).unwrap().provider,
+                Some(Provider::Xfyun)
+            ));
+        }
+        assert!(Config::parse(br#"{"hotkey":"F8","transcription":null}"#)
             .unwrap()
             .provider
             .is_none());
@@ -106,6 +127,7 @@ mod tests {
             r#"{"hotkey":"NoSuchKey"}"#,
             r#"{"hotkey":"F8","transciption":{}}"#,
             r#"{"hotkey":"F8","transcription":{"active":"x","providers":{}}}"#,
+            r#"{"hotkey":"F8","transcription":{"active":"x","providers":{"x":{"type":"xfyun","api_key":"fixture"}}}}"#,
             r#"{"hotkey":"F8","transcription":{"active":"x","providers":{"x":{"type":"http","url":"file:///tmp/test"}}}}"#,
             r#"{"hotkey":"F8","transcription":{"active":"x","providers":{"x":{"type":"command","program":" "}}}}"#,
         ] {

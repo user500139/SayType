@@ -20,6 +20,7 @@ const MAX_DIAGNOSTICS: usize = 4096;
 
 #[derive(Clone)]
 pub enum Provider {
+    Xfyun,
     Http {
         client: Client,
         url: Url,
@@ -52,13 +53,13 @@ impl Provider {
     }
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<Output> {
-        tokio::time::timeout(TIMEOUT, self.invoke(wav))
-            .await
-            .context("语音插件调用超时")?
-    }
-
-    async fn invoke(&self, wav: Vec<u8>) -> Result<Output> {
         let (body, diagnostics) = match self {
+            Self::Xfyun => {
+                return Ok(Output {
+                    text: crate::xfyun::transcribe(&wav).await?,
+                    diagnostics: String::new(),
+                })
+            }
             Self::Http { client, url, token } => {
                 let mut request = client
                     .post(url.clone())
@@ -92,7 +93,11 @@ impl Provider {
                 }
                 (body, String::new())
             }
-            Self::Command { program, args } => command(program, args, wav).await?,
+            Self::Command { program, args } => {
+                tokio::time::timeout(TIMEOUT, command(program, args, wav))
+                    .await
+                    .context("语音插件调用超时")??
+            }
         };
         let result: Transcript = serde_json::from_slice(&body)
             .map_err(|e| anyhow!("插件响应应为含 text 字符串的 JSON: {e} {diagnostics}"))?;

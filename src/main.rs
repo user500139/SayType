@@ -5,6 +5,7 @@ mod provider;
 mod session;
 mod shortcut;
 mod storage;
+mod xfyun;
 
 use anyhow::{bail, Context, Result};
 use global_hotkey::HotKeyState;

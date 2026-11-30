@@ -2,9 +2,22 @@
 
 **声写 · SayType** — 按住说话，松开成文。
 
-SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把光标放在正在使用的编辑器、浏览器或聊天窗口中，按住全局快捷键说话，松开后，SayType 将识别出的文字插入光标处。用户可以自行选择云端 API、本机已启动的识别服务，或本地可执行程序。
+SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把光标放在正在使用的编辑器、浏览器或聊天窗口中，按住全局快捷键说话，松开后，SayType 将识别出的文字插入光标处。默认使用科大讯飞的流式语音听写 API 识别普通话，也可以切换到自定义 HTTP 服务或本地可执行程序。
 
-## 构建与启动
+## 使用预编译发行包
+
+macOS 用户选择 `macos-universal.zip` 结尾的压缩包，同一个文件支持 Apple 芯片和 Intel。Windows 10/11 x64 用户选择 `windows-x64.zip` 结尾的压缩包。完整解压到准备长期存放的文件夹，运行时无需安装 Rust。
+
+| 操作 | macOS | Windows |
+| --- | --- | --- |
+| 首次配置讯飞 | 双击 `Configure-Xfyun.command` | 双击 `Configure-Xfyun.cmd` |
+| 开始听写 | 双击 `Start.command` | 双击 `Start.cmd` |
+
+首次配置会打开当前用户的凭据文件，填入自己应用的 APPID、APIKey、APISecret 并保存。已有凭据可直接启动。使用自定义服务或本地插件时，直接修改解压目录内的 `config.json` 即可。
+
+启动后保留终端窗口，切到目标输入框，按住 `Ctrl+Shift+Space` 说话，松开后等待文字写入。回到启动窗口按 `Ctrl+C` 可退出。包内的《使用说明.txt》提供系统授权步骤和运行日志位置。
+
+## 从源码构建与启动
 
 macOS 需要 Rust 和 Xcode Command Line Tools。Windows 源码构建推荐使用 Rust 的 MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。在项目目录编译发行版本。
 
@@ -17,7 +30,21 @@ cargo build --release --locked
 | macOS | `./target/release/say-type --config config.example.json` | `~/Library/Logs/SayType/say-type.log` |
 | Windows（PowerShell） | `.\target\release\say-type.exe --config config.example.json` | `%LOCALAPPDATA%\SayType\logs\say-type.log` |
 
-[最小配置](config.example.json)只注册快捷键。可以先验证按住录音、音量条和松开结束。此时音频仅在内存中处理，结束后丢弃。默认识别器留待后续接入。要获得转写结果，在 JSON 中加入下文的 `transcription` 配置，接入自己的服务或程序。
+[示例配置](config.example.json)只需填写快捷键，省略 `transcription` 时会使用讯飞。首次使用需在本机配置下方三项凭据。仅调试快捷键、麦克风和浮层时，可以显式设置 `"transcription": null`，松开后丢弃本次音频。
+
+## 默认识别器 · 科大讯飞
+
+在讯飞开放平台为应用开通「语音听写（流式版）」，将控制台提供的三个值写入**当前用户的凭据文件**。macOS 使用 `~/Library/Application Support/SayType/xfyun.json`，建议文件权限为 `0600`。Windows 使用 `%LOCALAPPDATA%\SayType\xfyun.json`。凭据在听写时读取，修改后下一次听写即生效。
+
+```json
+{
+  "app_id": "<APPID>",
+  "api_key": "<APIKey>",
+  "api_secret": "<APISecret>"
+}
+```
+
+松开快捷键后，SayType 将录音转换为原始 PCM，通过加密 WebSocket 按约 40 毫秒一帧发送，收齐最终文本和动态修正后一次写入输入框。上传按音频时长推进，因此较长的听写在松开后也需要相应的等待时间。讯飞单连接上限为 60 秒，SayType 会将长录音分段识别并合并文本，各段分别调用服务。可在运行日志中查看握手状态码或识别错误码。[讯飞流式语音听写文档](https://www.xfyun.cn/doc/asr/voicedictation/API.html)
 
 ## 使用流程
 
@@ -30,7 +57,7 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
 
 ## JSON 配置
 
-下面的配置定义了两个插件。`active` 填写本次使用的插件名，切换为 `local` 即可改用本地程序。端口、程序名和模型路径均为示例，需要替换为实际值。
+下面的配置展示如何覆盖默认识别器。`active` 填写本次使用的插件名，填 `local` 使用本地程序，填 `xfyun` 使用内置讯飞识别器。端口、程序名和模型路径均为示例，需要替换为实际值。
 
 ```json
 {
@@ -38,6 +65,7 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
   "transcription": {
     "active": "api",
     "providers": {
+      "xfyun": { "type": "xfyun" },
       "api": {
         "type": "http",
         "url": "http://127.0.0.1:8080/transcribe"
@@ -72,7 +100,7 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
 {"text": "明天下午三点开会。"}
 ```
 
-`text` 是必需的字符串字段。空字符串表示没有识别到语音，本次跳过写入。单次识别超过 60 秒、进程失败或成功响应格式错误时，CLI 将原因写入运行日志并恢复就绪。已有 API 或本地模型若采用其他输入输出格式，可用一个适配程序完成转换。
+`text` 是必需的字符串字段。空字符串表示没有识别到语音，本次跳过写入。自定义 HTTP 或本地命令插件调用超过 60 秒、进程失败或成功响应格式错误时，CLI 将原因写入运行日志并恢复就绪。已有 API 或本地模型若采用其他输入输出格式，可用一个适配程序完成转换。
 
 ## 模块与平台适配
 
@@ -80,14 +108,14 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
 | --- | --- |
 | 配置与 CLI | 读取 JSON，校验快捷键和插件配置，管理一次听写从录音到写入的状态 |
 | 快捷键与录音 | 用 Rust 的 `global-hotkey` 接收按下和松开事件，用 `cpal` 采集系统默认麦克风并统一音频格式。从同一录音流计算短时音量，实时驱动 macOS 和 Windows 上的录音浮层 |
-| 语音转文字 | 按协议调用 HTTP 服务或本地程序，将结果或错误交回听写流程 |
+| 语音转文字 | 调用讯飞流式听写，或按插件协议调用自定义 HTTP 服务、本地程序，将结果或错误交回听写流程 |
 | 焦点检测与文字写入 | macOS 用 Accessibility API 查询焦点，Windows 优先用 UI Automation 查询焦点。接口不可用时，可通过窗口句柄核对标准 Win32 编辑框。macOS 优先模拟 `⌘V`，必要时通过可写的选区插入文本。Windows 对可精确定位的原生文本框使用系统粘贴消息，其他可确认的编辑控件使用 Unicode 输入。临时使用剪贴板时会检查其是否被用户更新，再决定是否恢复 |
 
 macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音等依赖及实机验证确定。macOS 录音需要麦克风授权，跨应用定位和写入需要辅助功能授权。首次按键如出现授权提示，完成授权后松开并重新按住快捷键。Windows 录音受麦克风隐私设置控制，普通权限进程向管理员窗口模拟输入会受系统限制。[Apple 麦克风授权](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos) · [Apple 辅助功能授权](https://support.apple.com/guide/mac-help/mh43185/mac) · [Windows 输入权限限制](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)
 
 ## 自测
 
-`cargo test --locked` 运行合成音频、临时插件、听写流程和 CLI 静默模式测试。默认测试使用模拟音频。验证真实麦克风时，先授权，再运行 `cargo test --locked default_microphone_smoke -- --ignored`，短暂采样仅用于在内存中核验 WAV 格式。
+`cargo test --locked` 运行合成音频、讯飞鉴权与 WebSocket 回环、插件、听写流程和 CLI 静默模式测试。默认测试使用模拟音频。验证真实麦克风时，先授权，再运行 `cargo test --locked default_microphone_smoke -- --ignored`，短暂采样仅用于在内存中核验 WAV 格式。
 
 macOS 另提供 AppKit 集成测试，使用私有剪贴板和测试文本控件验证选区替换、并发复制和录音浮层。编译命令见 [native/macos.tests.m](native/macos.tests.m)。完整桌面验收可在目标编辑器中选中一段文字，按住说话并松开，确认音量条没有抢走焦点、结果替换了选区。再试一次，在识别期间切换输入框，检查日志中记录的结果文件。
 

@@ -6,6 +6,12 @@ description = "Push-to-talk dictation for macOS and Windows"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+hmac = "0.12"
+httpdate = "1"
+sha2 = "0.10"
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 cpal = "0.15.3"
 ctrlc = "3.4"
 global-hotkey = "0.10"

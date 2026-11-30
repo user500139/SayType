@@ -1,0 +1,406 @@
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#include <math.h>
+
+// AppKit calls and the lifetime of these objects are confined to the CLI's main thread.
+@interface STTarget : NSObject
+@property (strong) id element;
+@property pid_t pid;
+@property (strong) NSScreen *screen;
+@end
+@implementation STTarget
+@end
+
+static id ax_attribute(AXUIElementRef element, CFStringRef name) {
+    CFTypeRef value = NULL;
+    if (!element || AXUIElementCopyAttributeValue(element, name, &value) != kAXErrorSuccess)
+        return nil;
+    return CFBridgingRelease(value);
+}
+
+static BOOL ax_writable(AXUIElementRef element, CFStringRef name) {
+    Boolean writable = false;
+    return AXUIElementIsAttributeSettable(element, name, &writable) == kAXErrorSuccess && writable;
+}
+
+static id focused_element(void) {
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    // A hung foreground application must not stall shortcut processing indefinitely.
+    AXUIElementSetMessagingTimeout(system, 0.25f);
+    id result = ax_attribute(system, kAXFocusedUIElementAttribute);
+    CFRelease(system);
+    return result;
+}
+
+static BOOL editable(AXUIElementRef element) {
+    NSNumber *enabled = ax_attribute(element, kAXEnabledAttribute);
+    if ([enabled isEqual:@NO]) return NO;
+    NSNumber *editableFlag = ax_attribute(element, CFSTR("AXEditable"));
+    if ([editableFlag isKindOfClass:NSNumber.class]) return editableFlag.boolValue;
+
+    // AXValue is writable on sliders and checkboxes too. Require a text role
+    // or a writable text selection before considering a value editable.
+    if (ax_writable(element, kAXSelectedTextAttribute)) return YES;
+    NSString *role = ax_attribute(element, kAXRoleAttribute);
+    BOOL textRole = [role isEqual:(__bridge NSString *)kAXTextFieldRole]
+        || [role isEqual:(__bridge NSString *)kAXTextAreaRole]
+        || [role isEqual:(__bridge NSString *)kAXComboBoxRole];
+    return textRole && ax_writable(element, kAXValueAttribute);
+}
+
+static NSRect element_frame(AXUIElementRef element) {
+    id position = ax_attribute(element, kAXPositionAttribute);
+    id size = ax_attribute(element, kAXSizeAttribute);
+    if (!position || !size || CFGetTypeID((__bridge CFTypeRef)position) != AXValueGetTypeID()
+        || CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID()) return NSZeroRect;
+    CGPoint point;
+    CGSize extent;
+    if (!AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &point)
+        || !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &extent))
+        return NSZeroRect;
+    // AX uses a top-left origin on the primary display; AppKit uses bottom-left.
+    CGFloat primaryTop = NSMaxY(NSScreen.screens.firstObject.frame);
+    return NSMakeRect(point.x, primaryTop - point.y - extent.height, extent.width, extent.height);
+}
+
+static NSScreen *screen_for_rect(NSRect frame) {
+    NSScreen *best = nil;
+    CGFloat bestArea = 0;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect overlap = NSIntersectionRect(frame, screen.frame);
+        CGFloat area = NSWidth(overlap) * NSHeight(overlap);
+        if (area > bestArea) {
+            best = screen;
+            bestArea = area;
+        }
+    }
+    return best;
+}
+
+static NSScreen *fallback_screen(void) {
+    NSPoint mouse = NSEvent.mouseLocation;
+    for (NSScreen *screen in NSScreen.screens)
+        if (NSPointInRect(mouse, screen.frame)) return screen;
+    return NSScreen.mainScreen;
+}
+
+void st_mac_pump(void);
+
+const char *st_mac_init(void) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread) return "AppKit must be initialized on the main thread";
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+        // Dispatch pending launch events before creating the panel. Delivering
+        // them after its first orderFront can activate a newly launched CLI.
+        st_mac_pump();
+        return NULL;
+    }
+}
+
+void st_mac_pump(void) {
+    @autoreleasepool {
+        // Carbon hotkeys are delivered through NSApplication's normal event dispatch.
+        for (int i = 0; i < 64; i++) {
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast
+                inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (!event) break;
+            [NSApp sendEvent:event];
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0001, true);
+        [NSApp updateWindows];
+    }
+}
+
+const char *st_mac_microphone_ready(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+                case AVAuthorizationStatusAuthorized: return NULL;
+                case AVAuthorizationStatusNotDetermined:
+                    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                        (void)granted;
+                    }];
+                    return "Microphone permission requested; allow access, then press the shortcut again";
+                default: return "Microphone access is unavailable; check Privacy & Security > Microphone";
+            }
+        }
+        return NULL;
+    }
+}
+
+const char *st_mac_capture(void **out) {
+    @autoreleasepool {
+        *out = NULL;
+        if (!AXIsProcessTrusted()) {
+            // Request only on a user's first dictation gesture, not on every poll.
+            static dispatch_once_t permissionRequest;
+            dispatch_once(&permissionRequest, ^{
+                NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+                AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+            });
+            return "Accessibility permission required in Privacy & Security";
+        }
+        id focused = focused_element();
+        if (!focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID())
+            return "Cannot identify the focused control";
+        AXUIElementRef element = (__bridge AXUIElementRef)focused;
+        AXUIElementSetMessagingTimeout(element, 0.25f);
+        if (!editable(element)) return "Focused control does not expose text editing";
+        pid_t pid = 0;
+        if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 0)
+            return "Cannot identify the focused application";
+        STTarget *target = [STTarget new];
+        target.element = focused;
+        target.pid = pid;
+        target.screen = screen_for_rect(element_frame(element));
+        if (!target.screen) {
+            id window = ax_attribute(element, kAXWindowAttribute);
+            if (window) target.screen = screen_for_rect(element_frame((__bridge AXUIElementRef)window));
+        }
+        *out = (void *)CFBridgingRetain(target);
+        return NULL;
+    }
+}
+
+void st_mac_release(void *object) {
+    @autoreleasepool {
+        if (object) CFRelease(object);
+    }
+}
+
+static BOOL still_focused(STTarget *target) {
+    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != target.pid) return NO;
+    id current = focused_element();
+    if (!current || !CFEqual((__bridge CFTypeRef)current, (__bridge CFTypeRef)target.element)) return NO;
+    return editable((__bridge AXUIElementRef)current);
+}
+
+// Materialize all pasteboard items and representations before taking ownership.
+// If a lazy representation is unavailable, leave the user's clipboard intact.
+static NSArray<NSPasteboardItem *> *snapshot_board(NSPasteboard *board) {
+    NSMutableArray *copies = [NSMutableArray array];
+    NSArray *items = board.pasteboardItems;
+    if (!items.count && board.types.count) return nil;
+    for (NSPasteboardItem *source in items) {
+        NSPasteboardItem *copy = [NSPasteboardItem new];
+        for (NSPasteboardType type in source.types) {
+            NSData *data = [source dataForType:type];
+            if (!data || ![copy setData:data forType:type]) return nil;
+        }
+        [copies addObject:copy];
+    }
+    return copies;
+}
+
+static void restore_board(NSPasteboard *board, NSInteger owner, NSArray<NSPasteboardItem *> *copies) {
+    if (board.changeCount != owner) return;
+    [board clearContents];
+    if (copies.count) [board writeObjects:copies];
+}
+
+@interface STPastePayload : NSObject <NSPasteboardItemDataProvider>
+@property (copy) NSString *text;
+@property (atomic) BOOL fetched;
+@end
+@implementation STPastePayload
+- (void)pasteboard:(NSPasteboard *)board item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    self.fetched = [item setString:self.text forType:type];
+}
+@end
+
+static const char *direct_insert(STTarget *target, NSString *text) {
+    AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+    if (!still_focused(target)) return "Focus changed before insertion";
+    if (ax_writable(element, kAXSelectedTextAttribute)
+        && AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess)
+        return NULL;
+    return "Could not use the clipboard or insert into the selected text";
+}
+
+static BOOL selected_range(AXUIElementRef element, CFRange *range) {
+    id value = ax_attribute(element, kAXSelectedTextRangeAttribute);
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID()
+        && AXValueGetValue((__bridge AXValueRef)value, kAXValueCFRangeType, range);
+}
+
+static BOOL wait_for_paste(STPastePayload *payload, NSPasteboard *board, NSInteger owner,
+                          AXUIElementRef element, const CFRange *before) {
+    NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval nextCheck = start;
+    while (board.changeCount == owner) {
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (now - start >= 1.5) break;
+        if (payload.fetched && now >= nextCheck) {
+            // A clipboard history manager may request the text before the editor
+            // receives Cmd+V. Prefer the editor's own selection as confirmation.
+            if (before) {
+                CFRange after;
+                if (selected_range(element, &after)
+                    && (after.location != before->location || after.length != before->length)) return YES;
+            } else if (now - start >= 0.20) {
+                return YES;
+            }
+            nextCheck = now + 0.035;
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return NO;
+}
+
+const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
+    @autoreleasepool {
+        STTarget *target = (__bridge STTarget *)raw;
+        if (!still_focused(target)) return "Focus changed or is no longer editable";
+        NSString *text = [[NSString alloc] initWithBytes:utf8 length:length encoding:NSUTF8StringEncoding];
+        if (!text) return "Invalid UTF-8 text";
+        if (@available(macOS 10.15, *)) {
+            if (!CGPreflightPostEventAccess()) return direct_insert(target, text);
+        }
+
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        NSInteger baseline = board.changeCount;
+        NSArray *copies = snapshot_board(board);
+        if (!copies || baseline != board.changeCount) return direct_insert(target, text);
+
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, kVK_ANSI_V, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            return direct_insert(target, text);
+        }
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        const char *error = NULL;
+        STPastePayload *payload = [STPastePayload new];
+        payload.text = text;
+        NSPasteboardItem *item = [NSPasteboardItem new];
+        [item setDataProvider:payload forTypes:@[NSPasteboardTypeString]];
+        AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+        CFRange selection;
+        BOOL hasSelection = selected_range(element, &selection);
+        if (!still_focused(target) || baseline != board.changeCount) {
+            error = "Focus or clipboard changed while preparing to paste";
+        } else {
+            NSInteger owner = [board clearContents];
+            if (![board writeObjects:@[item]]) {
+                error = "Could not publish text to the clipboard";
+            } else {
+                owner = board.changeCount;
+                if (still_focused(target)) {
+                    CGEventPostToPid(target.pid, down);
+                    CGEventPostToPid(target.pid, up);
+                    // A fixed sleep can restore the previous contents before a slow
+                    // application fetches the string. Serve the actual paste request.
+                    if (!wait_for_paste(payload, board, owner, element, hasSelection ? &selection : NULL))
+                        error = "Paste was not confirmed before the clipboard changed or timed out";
+                } else {
+                    error = "Focus changed before paste";
+                }
+            }
+            restore_board(board, owner, copies);
+        }
+        CFRelease(down);
+        CFRelease(up);
+        return error;
+    }
+}
+
+static const NSUInteger STBars = 11;
+@interface STAudioView : NSView {
+    CGFloat _history[11];
+    CGFloat _envelope;
+    NSTimeInterval _lastSample;
+}
+- (void)resetMeter;
+- (void)acceptLevel:(float)value;
+@end
+
+@implementation STAudioView
+- (void)resetMeter {
+    memset(_history, 0, sizeof(_history));
+    _envelope = 0;
+    _lastSample = 0;
+    self.needsDisplay = YES;
+}
+- (void)acceptLevel:(float)value {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (now - _lastSample < 1.0 / 30.0) return;
+    _lastSample = now;
+    CGFloat level = isfinite(value) ? fminf(1, fmaxf(0, value)) : 0;
+    _envelope += (level - _envelope) * (level > _envelope ? 0.85 : 0.38);
+    memmove(_history, _history + 1, sizeof(CGFloat) * (STBars - 1));
+    _history[STBars - 1] = _envelope;
+    self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bounds = self.bounds;
+    [[NSColor colorWithWhite:0.12 alpha:0.93] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:16 yRadius:16] fill];
+    [NSColor.whiteColor setFill];
+    CGFloat step = 6, width = 3.2;
+    CGFloat left = NSMidX(bounds) - (step * (STBars - 1) + width) / 2;
+    for (NSUInteger i = 0; i < STBars; i++) {
+        CGFloat height = 3.5 + 19.5 * _history[i];
+        NSRect bar = NSMakeRect(left + i * step, NSMidY(bounds) - height / 2, width, height);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:width / 2 yRadius:width / 2] fill];
+    }
+}
+@end
+
+@interface STAudioPanel : NSPanel
+@end
+@implementation STAudioPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+void *st_mac_overlay_new(void) {
+    @autoreleasepool {
+        STAudioPanel *panel = [[STAudioPanel alloc] initWithContentRect:NSMakeRect(0, 0, 104, 34)
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        panel.releasedWhenClosed = NO;
+        panel.hidesOnDeactivate = NO;
+        panel.opaque = NO;
+        panel.hasShadow = YES;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.level = NSStatusWindowLevel;
+        panel.ignoresMouseEvents = YES;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        panel.contentView = [[STAudioView alloc] initWithFrame:NSMakeRect(0, 0, 104, 34)];
+        return (void *)CFBridgingRetain(panel);
+    }
+}
+
+void st_mac_overlay_show(void *raw, void *focus) {
+    @autoreleasepool {
+        STAudioPanel *panel = (__bridge STAudioPanel *)raw;
+        STTarget *target = (__bridge STTarget *)focus;
+        NSScreen *screen = target.screen;
+        if (!screen || ![NSScreen.screens containsObject:screen]) screen = fallback_screen();
+        if (!screen) return;
+        NSRect frame = screen.visibleFrame;
+        [panel setFrameOrigin:NSMakePoint(round(NSMidX(frame) - NSWidth(panel.frame) / 2), NSMinY(frame) + 18)];
+        [(STAudioView *)panel.contentView resetMeter];
+        [panel orderFrontRegardless];
+    }
+}
+
+void st_mac_overlay_level(void *raw, float level) {
+    @autoreleasepool {
+        STAudioPanel *panel = (__bridge STAudioPanel *)raw;
+        if (panel.visible) [(STAudioView *)panel.contentView acceptLevel:level];
+    }
+}
+
+void st_mac_overlay_hide(void *raw) {
+    @autoreleasepool {
+        [(__bridge STAudioPanel *)raw orderOut:nil];
+    }
+}

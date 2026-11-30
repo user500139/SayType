@@ -1,0 +1,118 @@
+mod audio;
+mod config;
+mod platform;
+mod provider;
+mod session;
+mod shortcut;
+mod storage;
+
+use anyhow::{bail, Context, Result};
+use global_hotkey::HotKeyState;
+use session::{Desktop, Microphone, Session};
+use std::{
+    env,
+    path::PathBuf,
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use storage::Storage;
+
+impl Microphone for audio::Recorder {
+    fn has_samples(&self) -> bool {
+        self.has_samples()
+    }
+    fn level(&self) -> f32 {
+        self.level()
+    }
+    fn error(&self) -> Option<String> {
+        self.error()
+    }
+    fn finish(self: Box<Self>) -> Result<Vec<u8>> {
+        (*self).finish()
+    }
+}
+
+struct LiveDesktop(platform::Overlay);
+
+impl Desktop for LiveDesktop {
+    type Target = platform::Target;
+    fn capture(&mut self) -> Result<Self::Target> {
+        platform::capture()
+    }
+    fn record(&mut self) -> Result<Box<dyn Microphone>> {
+        #[cfg(target_os = "macos")]
+        platform::microphone_ready()?;
+        Ok(Box::new(audio::Recorder::start()?))
+    }
+    fn show(&mut self, target: Option<&Self::Target>) {
+        self.0.show(target);
+    }
+    fn level(&mut self, level: f32) {
+        self.0.level(level);
+    }
+    fn hide(&mut self) {
+        self.0.hide();
+    }
+    fn insert(&mut self, target: &Self::Target, text: &str) -> Result<()> {
+        platform::insert(target, text)
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!("say-type --config <config.json>");
+        return ExitCode::SUCCESS;
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        println!("say-type {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let Ok(mut storage) = Storage::open() else {
+        return ExitCode::FAILURE;
+    };
+    let result = (|| {
+        if args.len() != 2 || args[0] != "--config" {
+            bail!("用法: say-type --config <config.json>");
+        }
+        let config = config::Config::load(&PathBuf::from(&args[1]))?;
+        run(config, &mut storage)
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            storage.log(&format!("启动或运行失败: {e:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(config: config::Config, storage: &mut Storage) -> Result<()> {
+    let running = Arc::new(AtomicBool::new(true));
+    let signal = Arc::clone(&running);
+    ctrlc::set_handler(move || signal.store(false, Ordering::Release)).context("注册退出信号")?;
+    let _shortcut_lock = storage.claim_shortcut(config.hotkey.id())?;
+    platform::init()?;
+    let overlay = platform::Overlay::new()?;
+    let mut shortcut = shortcut::Shortcut::register(config.hotkey)?;
+    let mut session = Session::new(LiveDesktop(overlay), storage.duplicate()?, config.provider)?;
+    storage.log("就绪");
+    while running.load(Ordering::Acquire) {
+        platform::pump();
+        while let Some(event) = shortcut.next() {
+            match event {
+                HotKeyState::Pressed => session.press(),
+                HotKeyState::Released => session.release(),
+            }
+        }
+        session.tick();
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    drop(session);
+    audio::shutdown();
+    Ok(())
+}

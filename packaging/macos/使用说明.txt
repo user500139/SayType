@@ -1,5 +1,7 @@
 声写 SayType · macOS 使用说明
 
+使用小米 MiMo（OpenRouter）听写时，请按 docs/使用说明.md 中的步骤配置本机密钥和 config.json。该版本可直接调用音频模型，无需 Python。
+
 解压与首次设置
 
 1. 在访达中双击 macOS 版 ZIP，把整个解压文件夹移到要长期存放的位置。请保留文件夹里的文件在一起。包中已包含适用于 Apple 芯片和 Intel 芯片 Mac 的通用程序，可以直接运行。

@@ -21,6 +21,7 @@ const MAX_DIAGNOSTICS: usize = 4096;
 #[derive(Clone)]
 pub enum Provider {
     Xfyun,
+    Llm(crate::llm::Llm),
     Http {
         client: Client,
         url: Url,
@@ -54,6 +55,12 @@ impl Provider {
 
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<Output> {
         let (body, diagnostics) = match self {
+            Self::Llm(model) => {
+                return Ok(Output {
+                    text: model.transcribe(&wav).await?,
+                    diagnostics: String::new(),
+                });
+            }
             Self::Xfyun => {
                 return Ok(Output {
                     text: crate::xfyun::transcribe(&wav).await?,

@@ -9,8 +9,8 @@ use reqwest::Url;
 use serde::Deserialize;
 use sha2::Sha256;
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
+    fs,
+    path::Path,
     time::{Duration, SystemTime},
 };
 
@@ -29,15 +29,6 @@ struct Credentials {
 }
 
 impl Credentials {
-    fn local_path() -> Result<PathBuf> {
-        #[cfg(target_os = "macos")]
-        let dir = PathBuf::from(env::var_os("HOME").context("缺少 HOME 环境变量")?)
-            .join("Library/Application Support");
-        #[cfg(windows)]
-        let dir = PathBuf::from(env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA 环境变量")?);
-        Ok(dir.join("SayType").join("xfyun.json"))
-    }
-
     fn read(path: &Path) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("无法读取讯飞凭据文件 {}", path.display()))?;
@@ -81,8 +72,9 @@ fn sign_at(creds: &Credentials, date: &str) -> Result<Url> {
 }
 
 pub(crate) async fn transcribe(wav: &[u8]) -> Result<String> {
-    let pcm = audio::pcm(wav)?;
-    let creds = Credentials::read(&Credentials::local_path()?)?;
+    let pcm = crate::audio::wav_pcm(wav)?;
+    ensure!(!pcm.is_empty(), "WAV 缺少完整的 PCM 采样");
+    let creds = Credentials::read(&crate::config::user_config_dir()?.join("xfyun.json"))?;
     let mut text = String::new();
     for (index, part) in audio::segments(pcm).enumerate() {
         let segment = tokio::time::timeout(REQUEST_TIMEOUT, transport::recognize(&creds, part))
@@ -97,6 +89,7 @@ pub(crate) async fn transcribe(wav: &[u8]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     #[test]
     fn fixed_time_signature_matches_independent_hmac_vector() {

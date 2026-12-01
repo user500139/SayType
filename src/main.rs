@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod llm;
 mod platform;
 mod provider;
 mod session;
@@ -21,6 +22,8 @@ use std::{
     time::Duration,
 };
 use storage::Storage;
+
+const USAGE: &str = "say-type [--config <config.json>]";
 
 impl Microphone for audio::Recorder {
     fn has_samples(&self) -> bool {
@@ -66,7 +69,7 @@ impl Desktop for LiveDesktop {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("say-type --config <config.json>");
+        println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     if args.len() == 1 && args[0] == "--version" {
@@ -77,10 +80,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let result = (|| {
-        if args.len() != 2 || args[0] != "--config" {
-            bail!("用法: say-type --config <config.json>");
-        }
-        let config = config::Config::load(&PathBuf::from(&args[1]))?;
+        let path = match args.as_slice() {
+            [] => config::user_config_dir()?.join("config.json"),
+            [flag, path] if flag == "--config" => PathBuf::from(path),
+            _ => bail!("用法: {USAGE}"),
+        };
+        let config = config::Config::load(&path)?;
         run(config, &mut storage)
     })();
     match result {

@@ -1,3 +1,6 @@
+mod wav;
+pub(crate) use wav::pcm as wav_pcm;
+
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 

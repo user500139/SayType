@@ -1,0 +1,19 @@
+{
+  "hotkey": "Ctrl+Shift+Space",
+  "transcription": {
+    "active": "local-gpt-audio",
+    "providers": {
+      "local-gpt-audio": {
+        "type": "command",
+        "program": "python3",
+        "args": ["plugins/local_gpt_audio.py"]
+      },
+      "openrouter-mimo": {
+        "type": "llm",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "xiaomi/mimo-v2.6-flash"
+      },
+      "xfyun": { "type": "xfyun" }
+    }
+  }
+}

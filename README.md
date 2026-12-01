@@ -2,9 +2,11 @@
 
 **声写 · SayType** — 按住说话，松开成文。
 
-SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把光标放在正在使用的编辑器、浏览器或聊天窗口中，按住全局快捷键说话，松开后，SayType 将识别出的文字插入光标处。默认使用科大讯飞的流式语音听写 API 识别普通话，也可以切换到自定义 HTTP 服务或本地可执行程序。
+SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把光标放在正在使用的编辑器、浏览器或聊天窗口中，按住全局快捷键说话，松开后，SayType 将识别出的文字插入光标处。默认使用科大讯飞的流式语音听写 API 识别普通话，也可以切换到自定义 HTTP 服务、本地可执行程序或支持音频输入的 LLM。
 
 ## 使用预编译发行包
+
+首次安装、配置识别器和试用听写的操作见[中文使用说明](docs/使用说明.md)。
 
 macOS 用户选择 `macos-universal.zip` 结尾的压缩包，同一个文件支持 Apple 芯片和 Intel。Windows 10/11 x64 用户选择 `windows-x64.zip` 结尾的压缩包。完整解压到准备长期存放的文件夹，运行时无需安装 Rust。
 
@@ -13,9 +15,9 @@ macOS 用户选择 `macos-universal.zip` 结尾的压缩包，同一个文件支
 | 首次配置讯飞 | 双击 `Configure-Xfyun.command` | 双击 `Configure-Xfyun.cmd` |
 | 开始听写 | 双击 `Start.command` | 双击 `Start.cmd` |
 
-首次配置会打开当前用户的凭据文件，填入自己应用的 APPID、APIKey、APISecret 并保存。已有凭据可直接启动。使用自定义服务或本地插件时，直接修改解压目录内的 `config.json` 即可。
+首次配置会打开当前用户的凭据文件，填入自己应用的 APPID、APIKey、APISecret 并保存。已有凭据可直接启动。使用其他识别器时，修改解压目录内的 `config.json`，设置相应插件及凭据即可。
 
-启动后保留终端窗口，切到目标输入框，按住 `Ctrl+Shift+Space` 说话，松开后等待文字写入。回到启动窗口按 `Ctrl+C` 可退出。包内的《使用说明.txt》提供系统授权步骤和运行日志位置。
+启动后保留终端窗口，切到目标输入框，按住 `Ctrl+Shift+Space` 说话，松开后等待文字写入。回到启动窗口按 `Ctrl+C` 可退出。
 
 ## 从源码构建与启动
 
@@ -31,6 +33,8 @@ cargo build --release --locked
 | Windows（PowerShell） | `.\target\release\say-type.exe --config config.example.json` | `%LOCALAPPDATA%\SayType\logs\say-type.log` |
 
 [示例配置](config.example.json)只需填写快捷键，省略 `transcription` 时会使用讯飞。首次使用需在本机配置下方三项凭据。仅调试快捷键、麦克风和浮层时，可以显式设置 `"transcription": null`，松开后丢弃本次音频。
+
+直接运行源码构建的 `say-type` 会加载当前用户的默认配置。macOS 使用 `~/Library/Application Support/SayType/config.json`，Windows 使用 `%LOCALAPPDATA%\SayType\config.json`。传入 `--config` 可指定本次使用的配置文件。
 
 ## 默认识别器 · 科大讯飞
 
@@ -55,9 +59,39 @@ cargo build --release --locked
 
 CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入的状态变化，以及错误原因，统一写入运行日志文件。首版一次处理一段听写，识别期间再次按键时，SayType 继续处理当前听写，并在日志中记录忙碌状态。回到终端按 `Ctrl+C` 退出。修改配置后重新启动即可生效。
 
+## 用小米 MiMo 听写（OpenRouter）
+
+SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 LocalGPT。松开快捷键后，SayType 将整段录音和转写指令发给 OpenRouter，由其路由到 `xiaomi/mimo-v2.6-flash` 的服务方，费用计入所用密钥对应的 OpenRouter 账号。[模型与价格](https://openrouter.ai/xiaomi/mimo-v2.6-flash)
+
+1. 将 OpenRouter API Key 单独存到当前用户的密钥文件。macOS 默认路径是 `~/Library/Application Support/LocalGPT/openrouter-api-key`，Windows 默认路径是 `%LOCALAPPDATA%\LocalGPT\openrouter-api-key`。文件中只填密钥，macOS 上可将权限设为 `0600`。
+2. 在自己的配置文件中，将下方对象加入 `transcription.providers`，并将 `transcription.active` 设为 `openrouter-mimo`。完整示例还包含本机 GPT 和讯飞，示例当前选中本机 GPT。[识别器配置示例](plugins/local-gpt-audio.example.json)
+3. 使用这份配置重启 SayType，按住快捷键说话，松开后等待文字写入。
+
+```json
+{
+  "openrouter-mimo": {
+    "type": "llm",
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "model": "xiaomi/mimo-v2.6-flash"
+  }
+}
+```
+
+上面的 OpenRouter 地址会读取第一步中的默认密钥文件。若密钥存放在别处，可在该条目中增加 `key_file`。绝对路径直接指向文件，相对路径以当前加载的配置文件所在目录为准。例如，使用 SayType 的用户默认配置时，`"key_file": "../LocalGPT/openrouter-api-key"` 指向同一用户的 LocalGPT 目录。
+
+## 用 GPT 听写（可选 Python 插件）
+
+松开快捷键后，插件把完整 WAV 和转写指令交给本机 LocalGPT 服务。服务将录音发送到 OpenAI 的 `gpt-audio-1.5`，模型直接听取音频并返回文字。调用按 OpenAI Platform API 计费。[音频聊天接口](https://developers.openai.com/api/docs/guides/audio-chat-completions)
+
+1. 准备 Python 3，启动支持音频的本机 LocalGPT 服务，地址为 `http://127.0.0.1:18765/v1`。插件从当前用户的 LocalGPT 目录读取本机访问令牌 `api-token`，OpenAI Platform Key 由服务管理。macOS 的 LocalGPT 目录是 `~/Library/Application Support/LocalGPT`，Windows 的约定目录是 `%LOCALAPPDATA%\LocalGPT`。
+2. 在仓库根目录运行 `./target/release/say-type --config plugins/local-gpt-audio.example.json` 即可选择 GPT。也可以将示例保存为自己的默认配置，将 `program` 和 `args` 中的脚本路径改成绝对路径。Windows 可将 `program` 设为实际的 `python.exe` 路径。[识别器配置示例](plugins/local-gpt-audio.example.json) · [插件源码](plugins/local_gpt_audio.py)
+3. 将 `transcription.active` 改为 `xfyun` 并重启即可切回讯飞。每次听写只调用选中的识别器。
+
+单次录音可传约 24 MiB WAV（按 SayType 的格式约 13 分钟），插件等待本地服务响应的超时为 50 秒。日志若提示“OpenAI API 项目余额已用完”，需要为该 Platform 项目补充 API 额度，或切换到讯飞。
+
 ## JSON 配置
 
-下面的配置展示如何覆盖默认识别器。`active` 填写本次使用的插件名，填 `local` 使用本地程序，填 `xfyun` 使用内置讯飞识别器。端口、程序名和模型路径均为示例，需要替换为实际值。
+内置识别器为讯飞（`xfyun`）。可扩展的插件有三类：`http`、`command` 和 `llm`。在 `providers` 中为每个实例取名，再把名字填入 `active`。下面的配置选中自定义 HTTP 服务。端口、程序名和模型路径需替换为实际值。
 
 ```json
 {
@@ -69,6 +103,11 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
       "api": {
         "type": "http",
         "url": "http://127.0.0.1:8080/transcribe"
+      },
+      "openrouter-mimo": {
+        "type": "llm",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "xiaomi/mimo-v2.6-flash"
       },
       "local": {
         "type": "command",
@@ -82,11 +121,12 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
 
 - 配置 **HTTP 服务**时，`url` 可以指向远端 HTTPS API，也可以指向本机已启动的 HTTP 服务。使用 Bearer 鉴权时，可在该插件的配置中加入 `"token_env": "SAYTYPE_API_TOKEN"`，由 SayType 从指定环境变量读取令牌。
 - 配置**本地程序**时，`program` 填写可执行文件路径或能从 `PATH` 找到的命令名，`args` 按顺序传参。SayType 在当前工作目录直接启动程序，通过标准输入、标准输出交换数据。
+- 配置 **LLM** 时，`url` 填写支持音频输入的 OpenAI 兼容 Chat Completions 完整端点，远端服务使用 HTTPS，本机回环地址也可使用 HTTP。`model` 填写该服务的音频模型 ID。若端点要求 Bearer 鉴权，使用 `key_file` 指定存放令牌的文本文件。只有上文所列的 OpenRouter 端点会自动查找其默认密钥，其他端点省略 `key_file` 时发送无鉴权请求。
 - 启动时，若 JSON 无效、`active` 指向未定义插件、当前插件缺少必要配置或快捷键注册失败，CLI 将具体原因写入运行日志并以非零退出码结束。
 
 ## 语音识别插件协议 v1
 
-一次请求对应一次完整听写。SayType 负责把麦克风采样转换为 **WAV（RIFF/WAVE，单声道、16 kHz、16 位有符号小端 PCM）**。两种接入方式使用相同的音频字节和结果结构，第三方可以用任意语言实现。
+一次请求对应一次完整听写。SayType 负责把麦克风采样转换为 **WAV（RIFF/WAVE，单声道、16 kHz、16 位有符号小端 PCM）**。`http` 和 `command` 插件按下表收发数据，第三方可以用任意语言实现。
 
 | 协议项 | HTTP API | 本地程序 |
 | --- | --- | --- |
@@ -102,13 +142,15 @@ CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入�
 
 `text` 是必需的字符串字段。空字符串表示没有识别到语音，本次跳过写入。自定义 HTTP 或本地命令插件调用超过 60 秒、进程失败或成功响应格式错误时，CLI 将原因写入运行日志并恢复就绪。已有 API 或本地模型若采用其他输入输出格式，可用一个适配程序完成转换。
 
+`llm` 使用 Chat Completions 协议。SayType 用 `application/json` 向配置的端点发送模型 ID 和一条用户消息，消息中含 `input_audio`（WAV 的 Base64 编码）及转写指令。请求指定文字输出，并按录音时长设置 `max_tokens`。使用 MiMo 时会另外发送 `"reasoning": {"enabled": false}`。服务正常完成后，SayType 从 `choices[0].message.content` 取出转写文本，空文本跳过写入。使用远端端点时，该服务会收到完整录音。
+
 ## 模块与平台适配
 
 | 模块 | 职责与首版选型 |
 | --- | --- |
 | 配置与 CLI | 读取 JSON，校验快捷键和插件配置，管理一次听写从录音到写入的状态 |
 | 快捷键与录音 | 用 Rust 的 `global-hotkey` 接收按下和松开事件，用 `cpal` 采集系统默认麦克风并统一音频格式。从同一录音流计算短时音量，实时驱动 macOS 和 Windows 上的录音浮层 |
-| 语音转文字 | 调用讯飞流式听写，或按插件协议调用自定义 HTTP 服务、本地程序，将结果或错误交回听写流程 |
+| 语音转文字 | 调用讯飞流式听写、自定义 HTTP 服务、本地程序或音频 LLM，将结果或错误交回听写流程 |
 | 焦点检测与文字写入 | macOS 用 Accessibility API 查询焦点，Windows 优先用 UI Automation 查询焦点。接口不可用时，可通过窗口句柄核对标准 Win32 编辑框。macOS 优先模拟 `⌘V`，必要时通过可写的选区插入文本。Windows 对可精确定位的原生文本框使用系统粘贴消息，其他可确认的编辑控件使用 Unicode 输入。临时使用剪贴板时会检查其是否被用户更新，再决定是否恢复 |
 
 macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音等依赖及实机验证确定。macOS 录音需要麦克风授权，跨应用定位和写入需要辅助功能授权。首次按键如出现授权提示，完成授权后松开并重新按住快捷键。Windows 录音受麦克风隐私设置控制，普通权限进程向管理员窗口模拟输入会受系统限制。[Apple 麦克风授权](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos) · [Apple 辅助功能授权](https://support.apple.com/guide/mac-help/mh43185/mac) · [Windows 输入权限限制](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)

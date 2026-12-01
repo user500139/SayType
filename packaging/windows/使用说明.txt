@@ -1,5 +1,7 @@
 声写 · SayType 使用说明（Windows 10 / 11，x64）
 
+使用小米 MiMo（OpenRouter）听写时，请按 docs/使用说明.md 中的步骤配置本机密钥和 config.json。该版本可直接调用音频模型，无需 Python。
+
 首次准备
 
 1. 在 ZIP 压缩包上点右键，选择“全部解压缩”。打开解压后的文件夹，将 Start.cmd、say-type.exe 和 config.json 保存在同一目录。本版未做发布者签名，Windows 首次启动时可能显示未知发布者。

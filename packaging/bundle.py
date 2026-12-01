@@ -22,7 +22,8 @@ def provider_guide():
     readme = (PROJECT / "README.md").read_text(encoding="utf-8")
     xfyun = readme[readme.index("## 默认识别器"):readme.index("## 使用流程")]
     plugins = readme[readme.index("## JSON 配置"):readme.index("## 模块与平台适配")]
-    return ("# SayType 识别器接入\n\n首次启动请阅读同目录的《使用说明.txt》。\n\n"
+    return ("# SayType\n\n[使用说明](docs/使用说明.md)包含首次配置、听写、"
+            "切换到小米 MiMo 和排查问题的步骤。\n\n"
             + xfyun + plugins).encode("utf-8")
 
 
@@ -61,6 +62,9 @@ def main():
                 add(archive, "config.json", config)
                 add(archive, "xfyun.example.json", template)
                 add(archive, "使用说明.txt", (PACKAGING / platform / "使用说明.txt").read_bytes())
+                for name in ("docs/使用说明.md", "plugins/local_gpt_audio.py",
+                             "plugins/local-gpt-audio.example.json"):
+                    add(archive, name, (PROJECT / name).read_bytes())
                 add(archive, "README.md", guide)
                 add(archive, "THIRD-PARTY-NOTICES.txt", notices)
         for path in sorted(Path(staging).glob("*.zip")):

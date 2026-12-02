@@ -110,7 +110,7 @@ static void test_overlay(void) {
     STTarget *target = [STTarget new];
     target.screen = NSScreen.screens.lastObject;
     NSRect visible = target.screen.visibleFrame;
-    st_mac_overlay_show(raw, (__bridge void *)target);
+    st_mac_overlay_show(raw, (__bridge void *)target, false);
     st_mac_pump();
     require(panel.visible && !panel.keyWindow, @"nonactivating panel is visible");
     require(fabs(NSMidX(panel.frame) - NSMidX(visible)) <= 1 && NSMinY(panel.frame) > NSMinY(visible),
@@ -128,8 +128,34 @@ static void test_overlay(void) {
     st_mac_overlay_level(raw, 0);
     CGFloat falling = [[meter valueForKey:@"envelope"] doubleValue];
     require(quiet < loud && falling > 0 && falling < loud, @"meter follows real level with decay");
+    NSRect recordingFrame = panel.frame;
+    st_mac_overlay_show(raw, NULL, true);
+    st_mac_pump();
+    require(panel.visible && !panel.keyWindow, @"transcribing panel stays visible without activation");
+    require(fabs(NSMidX(panel.frame) - NSMidX(recordingFrame)) <= 1
+        && NSMinY(panel.frame) == NSMinY(recordingFrame), @"state transition preserves display and position");
+    NSTextField *label = [meter valueForKey:@"statusLabel"];
+    NSTimer *spinner = [meter valueForKey:@"spinnerTimer"];
+    NSRect spinnerFrame = [[meter valueForKey:@"spinnerFrame"] rectValue];
+    require(!label.hidden && [label.stringValue isEqual:@"正在转写…"] && spinner.valid,
+        @"transcribing shows a readable label and spinner");
+    require(NSContainsRect(meter.bounds, label.frame) && NSContainsRect(meter.bounds, spinnerFrame)
+        && !NSIntersectsRect(label.frame, spinnerFrame), @"transcribing content fits without overlap");
+    NSUInteger initialStep = [[meter valueForKey:@"spinnerStep"] unsignedIntegerValue];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 0.5;
+    while ([[meter valueForKey:@"spinnerStep"] unsignedIntegerValue] == initialStep
+           && NSProcessInfo.processInfo.systemUptime < deadline) st_mac_pump();
+    require([[meter valueForKey:@"spinnerStep"] unsignedIntegerValue] != initialStep,
+        @"spinner animates while waiting without microphone samples");
+    after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    require(before == getpid() || after != getpid(), @"transcribing did not steal input focus");
     st_mac_overlay_hide(raw);
-    require(!panel.visible, @"hide panel on release");
+    require(!panel.visible && !spinner.valid, @"hide panel and stop animation on completion");
+    st_mac_overlay_show(raw, (__bridge void *)target, false);
+    require(label.hidden && [meter valueForKey:@"spinnerTimer"] == nil
+        && NSWidth(panel.frame) == NSWidth(recordingFrame),
+        @"next recording resets busy content and restores the compact meter");
+    st_mac_overlay_hide(raw);
     st_mac_release(raw);
 }
 

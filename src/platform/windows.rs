@@ -1,5 +1,6 @@
 //! Win32 desktop integration. The event pump, UI Automation objects and window
 //! live on the caller's main thread. The overlay never takes keyboard focus.
+use crate::session::OverlayState;
 use std::{
     cell::Cell,
     mem::size_of,
@@ -463,9 +464,11 @@ impl ClipboardPaste {
 
 const BAR_COUNT: usize = 11;
 const METER_CLASS: windows::core::PCWSTR = w!("SayType.RecordingMeter.v1");
+const SPINNER_TIMER: usize = 1;
 thread_local! {
     static OVERLAY_HWND: Cell<HWND> = Cell::new(HWND::default());
     static BARS: Cell<[f32; BAR_COUNT]> = const { Cell::new([0.0; BAR_COUNT]) };
+    static SPINNER_STEP: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 pub struct Overlay {
@@ -516,7 +519,7 @@ impl Overlay {
         }
     }
 
-    pub fn show(&mut self, target: Option<&Target>) {
+    pub fn show(&mut self, target: Option<&Target>, state: OverlayState) {
         unsafe {
             let foreground = target
                 .map(|t| t.foreground)
@@ -532,15 +535,28 @@ impl Overlay {
             if !GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return;
             }
-            let dpi = GetDpiForWindow(foreground).max(96) as i32;
-            let width = 112 * dpi / 96;
+            let dpi_window = if self.visible {
+                self.window
+            } else {
+                foreground
+            };
+            let dpi = GetDpiForWindow(dpi_window).max(96) as i32;
+            let transcribing = state == OverlayState::Transcribing;
+            let width = if transcribing { 152 } else { 112 } * dpi / 96;
             let height = 40 * dpi / 96;
-            let (x, y) = overlay_position(info.rcWork, width, height, 22 * dpi / 96);
+            let mut previous = RECT::default();
+            let (x, y) = if self.visible && GetWindowRect(self.window, &mut previous).is_ok() {
+                ((previous.left + previous.right - width) / 2, previous.top)
+            } else {
+                overlay_position(info.rcWork, width, height, 22 * dpi / 96)
+            };
             let shape = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
             if !shape.is_invalid() && SetWindowRgn(self.window, Some(shape), false) == 0 {
                 let _ = DeleteObject(shape.into());
             }
             BARS.with(|bars| bars.set([0.0; BAR_COUNT]));
+            let _ = KillTimer(Some(self.window), SPINNER_TIMER);
+            SPINNER_STEP.with(|step| step.set(transcribing.then_some(0)));
             self.visible = SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
@@ -552,12 +568,18 @@ impl Overlay {
             )
             .is_ok();
             self.last_frame = Instant::now();
+            if self.visible && transcribing {
+                SetTimer(Some(self.window), SPINNER_TIMER, 80, None);
+            }
             let _ = InvalidateRect(Some(self.window), None, false);
         }
     }
 
     pub fn level(&mut self, level: f32) {
-        if !self.visible || self.last_frame.elapsed() < Duration::from_millis(32) {
+        if !self.visible
+            || SPINNER_STEP.with(|step| step.get().is_some())
+            || self.last_frame.elapsed() < Duration::from_millis(32)
+        {
             return;
         }
         self.last_frame = Instant::now();
@@ -578,6 +600,8 @@ impl Overlay {
     pub fn hide(&mut self) {
         self.visible = false;
         unsafe {
+            let _ = KillTimer(Some(self.window), SPINNER_TIMER);
+            SPINNER_STEP.with(|step| step.set(None));
             let _ = ShowWindow(self.window, SW_HIDE);
         }
     }
@@ -585,6 +609,7 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.hide();
         OVERLAY_HWND.with(|cell| cell.set(HWND::default()));
         unsafe {
             let _ = DestroyWindow(self.window);
@@ -609,6 +634,17 @@ unsafe extern "system" fn overlay_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER if wparam.0 == SPINNER_TIMER => {
+            SPINNER_STEP.with(|step| {
+                if let Some(frame) = step.get() {
+                    step.set(Some((frame + 1) % 12));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_PAINT => {
             unsafe { paint_meter(hwnd) };
             LRESULT(0)
@@ -630,19 +666,79 @@ unsafe fn paint_meter(hwnd: HWND) {
             FillRect(dc, &rect, HBRUSH(brush.0));
             SetDCBrushColor(dc, COLORREF(0x00F2F9F6));
             let height = rect.bottom - rect.top;
-            let gap = (height / 6).max(3);
-            let bar_width = (height / 12).max(2);
-            let left = (rect.right - ((BAR_COUNT as i32 - 1) * gap + bar_width)) / 2;
-            for (idx, amplitude) in BARS.with(Cell::get).iter().enumerate() {
-                let h = bar_width + (height as f32 * 0.58 * amplitude) as i32;
-                let x = left + idx as i32 * gap;
-                let y = (height - h) / 2;
-                let _ = RoundRect(dc, x, y, x + bar_width, y + h, bar_width, bar_width);
+            if let Some(step) = SPINNER_STEP.with(Cell::get) {
+                paint_transcribing(dc, rect, step);
+            } else {
+                let gap = (height / 6).max(3);
+                let bar_width = (height / 12).max(2);
+                let left = (rect.right - ((BAR_COUNT as i32 - 1) * gap + bar_width)) / 2;
+                for (idx, amplitude) in BARS.with(Cell::get).iter().enumerate() {
+                    let h = bar_width + (height as f32 * 0.58 * amplitude) as i32;
+                    let x = left + idx as i32 * gap;
+                    let y = (height - h) / 2;
+                    let _ = RoundRect(dc, x, y, x + bar_width, y + h, bar_width, bar_width);
+                }
             }
             SelectObject(dc, previous_brush);
             SelectObject(dc, previous_pen);
         }
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe fn paint_transcribing(dc: HDC, rect: RECT, step: u8) {
+    unsafe {
+        let height = rect.bottom - rect.top;
+        let font = CreateFontW(
+            -13 * height / 40,
+            0,
+            0,
+            0,
+            FW_MEDIUM.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            w!("Microsoft YaHei UI"),
+        );
+        let previous_font = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00FFFFFF));
+        let mut text: Vec<u16> = "正在转写…".encode_utf16().collect();
+        let mut text_rect = RECT::default();
+        DrawTextW(dc, &mut text, &mut text_rect, DT_CALCRECT | DT_SINGLELINE);
+        let spinner_width = 16 * height / 40;
+        let gap = 8 * height / 40;
+        let left = (rect.right - text_rect.right - spinner_width - gap) / 2;
+        let cx = left + spinner_width / 2;
+        let cy = height / 2;
+        let radius = 6.0 * height as f32 / 40.0;
+        let dot = (height / 20).max(2);
+        for i in 0..12u8 {
+            let angle = i as f32 * std::f32::consts::TAU / 12.0;
+            let fade = (step + 12 - i) % 12;
+            let shade = 245 - fade as u32 * 14;
+            SetDCBrushColor(dc, COLORREF(shade * 0x00010101));
+            let x = cx + (angle.sin() * radius).round() as i32 - dot / 2;
+            let y = cy - (angle.cos() * radius).round() as i32 - dot / 2;
+            let _ = Ellipse(dc, x, y, x + dot, y + dot);
+        }
+        text_rect.left = left + spinner_width + gap;
+        text_rect.right = rect.right;
+        text_rect.top = 0;
+        text_rect.bottom = height;
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut text_rect,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+        SelectObject(dc, previous_font);
+        let _ = DeleteObject(font.into());
     }
 }
 
@@ -670,7 +766,7 @@ mod tests {
 
     #[test]
     fn overlay_window_is_hidden_and_ignores_mouse_and_activation() -> Result<()> {
-        let overlay = Overlay::new()?;
+        let mut overlay = Overlay::new()?;
         unsafe {
             assert!(!IsWindowVisible(overlay.window).as_bool());
             let style = WINDOW_EX_STYLE(GetWindowLongW(overlay.window, GWL_EXSTYLE) as u32);
@@ -683,6 +779,28 @@ mod tests {
                 SendMessageW(overlay.window, WM_MOUSEACTIVATE, None, None),
                 LRESULT(MA_NOACTIVATE as isize)
             );
+            overlay.show(None, OverlayState::Recording);
+            let mut recording = RECT::default();
+            GetWindowRect(overlay.window, &mut recording)?;
+            overlay.show(None, OverlayState::Transcribing);
+            let mut transcribing = RECT::default();
+            GetWindowRect(overlay.window, &mut transcribing)?;
+            assert!(IsWindowVisible(overlay.window).as_bool());
+            assert_ne!(GetForegroundWindow(), overlay.window);
+            assert_eq!(recording.top, transcribing.top);
+            assert!(
+                (recording.left + recording.right - transcribing.left - transcribing.right).abs()
+                    <= 1
+            );
+            assert_eq!(SPINNER_STEP.with(Cell::get), Some(0));
+            SendMessageW(overlay.window, WM_TIMER, Some(WPARAM(SPINNER_TIMER)), None);
+            assert_eq!(SPINNER_STEP.with(Cell::get), Some(1));
+            overlay.hide();
+            assert!(!IsWindowVisible(overlay.window).as_bool());
+            assert_eq!(SPINNER_STEP.with(Cell::get), None);
+            overlay.show(None, OverlayState::Recording);
+            assert_eq!(SPINNER_STEP.with(Cell::get), None);
+            overlay.hide();
         }
         Ok(())
     }

@@ -12,11 +12,17 @@ pub trait Microphone {
     fn finish(self: Box<Self>) -> Result<Vec<u8>>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayState {
+    Recording,
+    Transcribing,
+}
+
 pub trait Desktop {
     type Target;
     fn capture(&mut self) -> Result<Self::Target>;
     fn record(&mut self) -> Result<Box<dyn Microphone>>;
-    fn show(&mut self, target: Option<&Self::Target>);
+    fn show(&mut self, target: Option<&Self::Target>, state: OverlayState);
     fn level(&mut self, level: f32);
     fn hide(&mut self);
     fn insert(&mut self, target: &Self::Target, text: &str) -> Result<()>;
@@ -101,22 +107,25 @@ impl<D: Desktop> Session<D> {
         else {
             unreachable!()
         };
-        self.desktop.hide();
         self.storage.log("录音结束");
         let wav = match mic.finish() {
             Ok(bytes) => bytes,
             Err(e) => {
+                self.desktop.hide();
                 self.storage.log(&format!("录音失败: {e:#}"));
                 return;
             }
         };
         if let Some(provider) = self.provider.clone() {
+            self.desktop
+                .show(target.as_ref(), OverlayState::Transcribing);
             self.storage.log("开始识别");
             let task = self
                 .runtime
                 .spawn(async move { provider.transcribe(wav).await });
             self.phase = Phase::Recognizing { target, task };
         } else {
+            self.desktop.hide();
             self.storage.log("未配置语音插件，已结束本次录音");
         }
     }
@@ -135,7 +144,7 @@ impl<D: Desktop> Session<D> {
                     self.storage.log(&format!("录音中断: {error}"));
                 } else if mic.has_samples() {
                     if !*visible {
-                        self.desktop.show(target.as_ref());
+                        self.desktop.show(target.as_ref(), OverlayState::Recording);
                         *visible = true;
                         self.storage.log("录音中");
                     }
@@ -150,6 +159,9 @@ impl<D: Desktop> Session<D> {
         else {
             unreachable!()
         };
+        // Every completion path (including empty output and provider failures)
+        // ends the busy indicator before attempting to insert the result.
+        self.desktop.hide();
         let result = self
             .runtime
             .block_on(task)
@@ -201,7 +213,7 @@ impl<D: Desktop> Drop for Session<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::tests::http_fixture;
+    use crate::provider::tests::{http_fixture, http_fixture_with_gate};
     use std::{
         fs,
         sync::{
@@ -225,6 +237,7 @@ mod tests {
                 .then(|| "device disconnected".into())
         }
         fn finish(self: Box<Self>) -> Result<Vec<u8>> {
+            anyhow::ensure!(!self.0.load(Ordering::Relaxed), "device disconnected");
             Ok(crate::audio::fixture_wav())
         }
     }
@@ -232,7 +245,8 @@ mod tests {
     #[derive(Default)]
     struct FakeDesktop {
         focused: usize,
-        shown: bool,
+        shown: Option<OverlayState>,
+        hides: usize,
         starts: usize,
         meter: f32,
         inserted: Vec<String>,
@@ -247,14 +261,15 @@ mod tests {
             self.starts += 1;
             Ok(Box::new(FakeMic(Arc::clone(&self.unplugged))))
         }
-        fn show(&mut self, _: Option<&usize>) {
-            self.shown = true;
+        fn show(&mut self, _: Option<&usize>, state: OverlayState) {
+            self.shown = Some(state);
         }
         fn level(&mut self, level: f32) {
             self.meter = level;
         }
         fn hide(&mut self) {
-            self.shown = false;
+            self.shown = None;
+            self.hides += 1;
         }
         fn insert(&mut self, target: &usize, text: &str) -> Result<()> {
             anyhow::ensure!(*target == self.focused, "focus changed");
@@ -266,7 +281,8 @@ mod tests {
     #[test]
     fn hotkey_to_plugin_to_original_focus_or_recovery_file() {
         for switch_focus in [false, true] {
-            let (addr, worker) = http_fixture(200, r#"{"text":"听写内容"}"#);
+            let (respond, gate) = std::sync::mpsc::channel();
+            let (addr, worker) = http_fixture_with_gate(200, r#"{"text":"听写内容"}"#, Some(gate));
             let provider = Provider::http(format!("http://{addr}").parse().unwrap(), None).unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mut s = Session::new(
@@ -278,22 +294,29 @@ mod tests {
             s.press();
             s.press();
             s.tick();
-            assert!(s.desktop.shown);
+            assert_eq!(s.desktop.shown, Some(OverlayState::Recording));
             assert_eq!(s.desktop.meter, 0.7);
             s.release();
-            assert!(!s.desktop.shown);
+            assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
+            assert_eq!(s.desktop.hides, 0, "switch state without hiding the panel");
             if switch_focus {
                 s.desktop.focused = 1;
             }
             s.press();
             s.release();
             assert_eq!(s.desktop.starts, 1);
+            for _ in 0..5 {
+                s.tick();
+                assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
+            }
+            respond.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !matches!(s.phase, Phase::Ready) {
                 assert!(Instant::now() < deadline, "recognition did not finish");
                 s.tick();
                 std::thread::sleep(Duration::from_millis(2));
             }
+            assert_eq!(s.desktop.shown, None);
             assert_eq!(worker.join().unwrap().1, crate::audio::fixture_wav());
             if switch_focus {
                 assert!(s.desktop.inserted.is_empty());
@@ -326,13 +349,63 @@ mod tests {
         s.tick();
         s.desktop.unplugged.store(true, Ordering::Relaxed);
         s.tick();
-        assert!(!s.desktop.shown);
+        assert_eq!(s.desktop.shown, None);
         s.release();
         s.desktop.unplugged.store(false, Ordering::Relaxed);
         s.press();
+        s.tick();
         s.release();
         assert_eq!(s.desktop.starts, 2);
         assert!(matches!(s.phase, Phase::Ready));
         assert!(s.desktop.inserted.is_empty());
+        assert_eq!(s.desktop.shown, None);
+    }
+
+    #[test]
+    fn empty_output_and_provider_errors_dismiss_transcribing() {
+        for (status, response) in [(200, r#"{"text":""}"#), (500, r#"{"error":"unavailable"}"#)] {
+            let (addr, worker) = http_fixture(status, response);
+            let provider = Provider::http(format!("http://{addr}").parse().unwrap(), None).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Session::new(
+                FakeDesktop::default(),
+                Storage::at(dir.path()).unwrap(),
+                Some(provider),
+            )
+            .unwrap();
+            s.press();
+            // A quick release can reach transcription before the first meter tick.
+            s.release();
+            assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(s.phase, Phase::Ready) {
+                assert!(Instant::now() < deadline, "recognition did not finish");
+                s.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            worker.join().unwrap();
+            assert_eq!(s.desktop.shown, None);
+            assert!(s.desktop.inserted.is_empty());
+            s.press();
+            s.tick();
+            assert_eq!(s.desktop.shown, Some(OverlayState::Recording));
+        }
+    }
+
+    #[test]
+    fn recording_failure_on_release_dismisses_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(
+            FakeDesktop::default(),
+            Storage::at(dir.path()).unwrap(),
+            Some(Provider::Xfyun),
+        )
+        .unwrap();
+        s.press();
+        s.tick();
+        s.desktop.unplugged.store(true, Ordering::Relaxed);
+        s.release();
+        assert_eq!(s.desktop.shown, None);
+        assert!(matches!(s.phase, Phase::Ready));
     }
 }

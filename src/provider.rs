@@ -213,6 +213,14 @@ pub(crate) mod tests {
         status: u16,
         response: &'static str,
     ) -> (SocketAddr, JoinHandle<(String, Vec<u8>)>) {
+        http_fixture_with_gate(status, response, None)
+    }
+
+    pub fn http_fixture_with_gate(
+        status: u16,
+        response: &'static str,
+        gate: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (SocketAddr, JoinHandle<(String, Vec<u8>)>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let task = thread::spawn(move || {
@@ -240,6 +248,9 @@ pub(crate) mod tests {
                 .unwrap();
             let mut bytes = vec![0; len];
             reader.read_exact(&mut bytes).unwrap();
+            if let Some(gate) = gate {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             write!(socket, "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
             (headers, bytes)
         });

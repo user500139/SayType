@@ -10,7 +10,7 @@ mod xfyun;
 
 use anyhow::{bail, Context, Result};
 use global_hotkey::HotKeyState;
-use session::{Desktop, Microphone, Session};
+use session::{Desktop, Microphone, OverlayState, Session};
 use std::{
     env,
     path::PathBuf,
@@ -52,8 +52,8 @@ impl Desktop for LiveDesktop {
         platform::microphone_ready()?;
         Ok(Box::new(audio::Recorder::start()?))
     }
-    fn show(&mut self, target: Option<&Self::Target>) {
-        self.0.show(target);
+    fn show(&mut self, target: Option<&Self::Target>, state: OverlayState) {
+        self.0.show(target, state);
     }
     fn level(&mut self, level: f32) {
         self.0.level(level);

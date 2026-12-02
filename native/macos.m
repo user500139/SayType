@@ -9,6 +9,9 @@
 @property (strong) id element;
 @property pid_t pid;
 @property (strong) NSScreen *screen;
+@property (copy) NSString *valueAtCapture;
+@property CFRange selectionAtCapture;
+@property BOOL hasSelectionAtCapture;
 @end
 @implementation STTarget
 @end
@@ -48,6 +51,23 @@ static BOOL editable(AXUIElementRef element) {
         || [role isEqual:(__bridge NSString *)kAXTextAreaRole]
         || [role isEqual:(__bridge NSString *)kAXComboBoxRole];
     return textRole && ax_writable(element, kAXValueAttribute);
+}
+
+static BOOL selected_range(AXUIElementRef element, CFRange *range) {
+    id value = ax_attribute(element, kAXSelectedTextRangeAttribute);
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID()
+        && AXValueGetValue((__bridge AXValueRef)value, kAXValueCFRangeType, range);
+}
+
+static void remember_selection(STTarget *target) {
+    AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+    id value = ax_attribute(element, kAXValueAttribute);
+    if ([value isKindOfClass:NSString.class] && [value length] <= 1024 * 1024)
+        target.valueAtCapture = value;
+    CFRange selection;
+    target.hasSelectionAtCapture = selected_range(element, &selection)
+        && selection.location >= 0 && selection.length >= 0;
+    if (target.hasSelectionAtCapture) target.selectionAtCapture = selection;
 }
 
 static NSRect element_frame(AXUIElementRef element) {
@@ -156,6 +176,7 @@ const char *st_mac_capture(void **out) {
         STTarget *target = [STTarget new];
         target.element = focused;
         target.pid = pid;
+        remember_selection(target);
         target.screen = screen_for_rect(element_frame(element));
         if (!target.screen) {
             id window = ax_attribute(element, kAXWindowAttribute);
@@ -221,10 +242,65 @@ static const char *direct_insert(STTarget *target, NSString *text) {
     return "Could not use the clipboard or insert into the selected text";
 }
 
-static BOOL selected_range(AXUIElementRef element, CFRange *range) {
-    id value = ax_attribute(element, kAXSelectedTextRangeAttribute);
-    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID()
-        && AXValueGetValue((__bridge AXValueRef)value, kAXValueCFRangeType, range);
+// Address the retained accessibility element directly. Never send a paste key
+// to a background application: it may now have a different focused control.
+static const char *background_insert(STTarget *target, NSString *text) {
+    AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+    pid_t pid = 0;
+    if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid != target.pid || !editable(element))
+        return "Original text field is no longer available or editable";
+    id current = ax_attribute(element, kAXValueAttribute);
+    CFRange currentSelection = CFRangeMake(-1, 0);
+    BOOL hasSelection = selected_range(element, &currentSelection)
+        && currentSelection.location >= 0 && currentSelection.length >= 0;
+    CFRange selection = currentSelection;
+    // Single-line fields often discard their selection when their shared field
+    // editor moves elsewhere. Retain the captured range while the text matches.
+    if (target.hasSelectionAtCapture && [current isKindOfClass:NSString.class]
+        && [current isEqual:target.valueAtCapture]) {
+        selection = target.selectionAtCapture;
+    } else if ([current isKindOfClass:NSString.class] && [current length] == 0) {
+        selection = CFRangeMake(0, 0);
+    } else if (!hasSelection) {
+        return "Cannot locate the original text insertion point";
+    }
+    if (selection.location < 0 || selection.length < 0)
+        return "Original text selection is unavailable";
+    BOOL canReplaceSelection = ax_writable(element, kAXSelectedTextAttribute);
+    if (canReplaceSelection) {
+        if (!hasSelection || selection.location != currentSelection.location
+            || selection.length != currentSelection.length) {
+            AXValueRef range = AXValueCreate(kAXValueCFRangeType, &selection);
+            AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute, range);
+            CFRelease(range);
+            canReplaceSelection = error == kAXErrorSuccess;
+        }
+    }
+    if (canReplaceSelection) {
+        AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)text);
+        return error == kAXErrorSuccess ? NULL : "Original text field rejected background insertion";
+    }
+    // Some plain text fields expose only a writable value. Preserve both sides
+    // of their selection instead of replacing the entire field with the dictation.
+    if (![current isKindOfClass:NSString.class] || !ax_writable(element, kAXValueAttribute))
+        return "Original text field does not support background insertion";
+    NSString *before = current;
+    if ((NSUInteger)selection.location > before.length
+        || (NSUInteger)selection.length > before.length - (NSUInteger)selection.location)
+        return "Original text selection is outside the field";
+    NSRange range = NSMakeRange((NSUInteger)selection.location, (NSUInteger)selection.length);
+    NSString *updated = [before stringByReplacingCharactersInRange:range withString:text];
+    if (![ax_attribute(element, kAXValueAttribute) isEqual:before])
+        return "Original text changed while preparing background insertion";
+    AXError error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)updated);
+    if (error != kAXErrorSuccess) return "Original text field rejected its updated value";
+    if (ax_writable(element, kAXSelectedTextRangeAttribute)) {
+        CFRange caret = CFRangeMake(selection.location + (CFIndex)text.length, 0);
+        AXValueRef value = AXValueCreate(kAXValueCFRangeType, &caret);
+        AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute, value);
+        CFRelease(value);
+    }
+    return NULL;
 }
 
 static BOOL wait_for_paste(STPastePayload *payload, NSPasteboard *board, NSInteger owner,
@@ -254,9 +330,9 @@ static BOOL wait_for_paste(STPastePayload *payload, NSPasteboard *board, NSInteg
 const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
     @autoreleasepool {
         STTarget *target = (__bridge STTarget *)raw;
-        if (!still_focused(target)) return "Focus changed or is no longer editable";
         NSString *text = [[NSString alloc] initWithBytes:utf8 length:length encoding:NSUTF8StringEncoding];
         if (!text) return "Invalid UTF-8 text";
+        if (!still_focused(target)) return background_insert(target, text);
         if (@available(macOS 10.15, *)) {
             if (!CGPreflightPostEventAccess()) return direct_insert(target, text);
         }

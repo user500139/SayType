@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use windows::{
-    core::{w, Error as WinError, Interface},
+    core::{w, Error as WinError, Interface, BSTR},
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
@@ -54,6 +54,67 @@ pub struct Target {
     control: Control,
     foreground: HWND,
     rect: Option<RECT>,
+    process_id: u32,
+    text_snapshot: Option<TextSnapshot>,
+}
+
+struct TextSnapshot {
+    before: String,
+    prefix: String,
+    suffix: String,
+}
+
+impl TextSnapshot {
+    fn capture(element: &IUIAutomationElement) -> Result<Self> {
+        unsafe {
+            let value =
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+            let before = value.CurrentValue()?.to_string();
+            ensure!(
+                before.len() <= 1024 * 1024,
+                "text field exceeds snapshot limit"
+            );
+            if before.is_empty() {
+                return Ok(Self {
+                    before,
+                    prefix: String::new(),
+                    suffix: String::new(),
+                });
+            }
+            let text =
+                element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)?;
+            let selection = text.GetSelection()?;
+            ensure!(
+                selection.Length()? == 1,
+                "text field has no single insertion range"
+            );
+            let selected = selection.GetElement(0)?;
+            let prefix = text.DocumentRange()?;
+            prefix.MoveEndpointByRange(
+                TextPatternRangeEndpoint_End,
+                &selected,
+                TextPatternRangeEndpoint_Start,
+            )?;
+            let suffix = text.DocumentRange()?;
+            suffix.MoveEndpointByRange(
+                TextPatternRangeEndpoint_Start,
+                &selected,
+                TextPatternRangeEndpoint_End,
+            )?;
+            let prefix = prefix.GetText(1024 * 1024)?.to_string();
+            let suffix = suffix.GetText(1024 * 1024)?.to_string();
+            let selected = selected.GetText(1024 * 1024)?.to_string();
+            ensure!(
+                format!("{prefix}{selected}{suffix}") == before,
+                "text and value ranges disagree"
+            );
+            Ok(Self {
+                before,
+                prefix,
+                suffix,
+            })
+        }
+    }
 }
 
 enum Control {
@@ -63,10 +124,7 @@ enum Control {
 
 fn editable(element: &IUIAutomationElement) -> Result<bool> {
     unsafe {
-        if !element.CurrentIsEnabled()?.as_bool()
-            || !element.CurrentHasKeyboardFocus()?.as_bool()
-            || element.CurrentIsPassword()?.as_bool()
-        {
+        if !element.CurrentIsEnabled()?.as_bool() || element.CurrentIsPassword()?.as_bool() {
             return Ok(false);
         }
         let kind = element.CurrentControlType()?;
@@ -117,7 +175,10 @@ fn capture_automation() -> Result<Option<Control>> {
         let element = automation
             .GetFocusedElement()
             .context("UI Automation GetFocusedElement")?;
-        Ok(editable(&element)?.then_some(Control::Automation(automation, element)))
+        Ok(
+            (element.CurrentHasKeyboardFocus()?.as_bool() && editable(&element)?)
+                .then_some(Control::Automation(automation, element)),
+        )
     }
 }
 
@@ -131,18 +192,24 @@ fn native_focused_edit(foreground: HWND) -> Option<HWND> {
         };
         GetGUIThreadInfo(GetWindowThreadProcessId(foreground, None), &mut gui).ok()?;
         let hwnd = gui.hwndFocus;
-        if hwnd.is_invalid()
-            || GetAncestor(hwnd, GA_ROOT) != foreground
+        native_editable(hwnd, foreground).then_some(hwnd)
+    }
+}
+
+fn native_editable(hwnd: HWND, parent: HWND) -> bool {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || GetAncestor(hwnd, GA_ROOT) != parent
             || !IsWindowEnabled(hwnd).as_bool()
         {
-            return None;
+            return false;
         }
         let mut name = [0; 128];
         let len = GetClassNameW(hwnd, &mut name);
         let name = String::from_utf16_lossy(&name[..len as usize]).to_ascii_lowercase();
         let style = GetWindowLongW(hwnd, GWL_STYLE);
         let native = name == "edit" || name.starts_with("richedit");
-        (native && style & (ES_PASSWORD | ES_READONLY) == 0).then_some(hwnd)
+        native && style & (ES_PASSWORD | ES_READONLY) == 0
     }
 }
 
@@ -171,15 +238,42 @@ pub fn capture() -> Result<Target> {
             }
         }
         .filter(|r| r.right > r.left && r.bottom > r.top);
+        let mut process_id = 0;
+        GetWindowThreadProcessId(foreground, Some(&mut process_id));
+        let text_snapshot = match &control {
+            Control::Automation(_, element) => TextSnapshot::capture(element).ok(),
+            Control::NativeEdit(_) => None,
+        };
         Ok(Target {
             control,
             foreground,
             rect,
+            process_id,
+            text_snapshot,
         })
     }
 }
 
 impl Target {
+    fn check_available(&self) -> Result<()> {
+        unsafe {
+            let mut process_id = 0;
+            GetWindowThreadProcessId(self.foreground, Some(&mut process_id));
+            ensure!(
+                process_id != 0 && process_id == self.process_id,
+                "original window is unavailable"
+            );
+            let available = match &self.control {
+                // A browser can expose a renderer-owned element beneath a
+                // window owned by its main process. Keep the retained UIA identity.
+                Control::Automation(_, element) => editable(element)?,
+                Control::NativeEdit(hwnd) => native_editable(*hwnd, self.foreground),
+            };
+            ensure!(available, "original text field is no longer editable");
+            Ok(())
+        }
+    }
+
     fn check(&self) -> Result<()> {
         unsafe {
             ensure!(
@@ -204,7 +298,13 @@ impl Target {
     /// WM_PASTE is synchronous for a native Edit/RichEdit control. Never send
     /// it to an entire browser/host HWND representing many virtual UIA elements.
     fn native_edit(&self) -> Option<HWND> {
-        let hwnd = native_focused_edit(self.foreground)?;
+        let hwnd = match &self.control {
+            Control::NativeEdit(hwnd) => *hwnd,
+            Control::Automation(_, element) => unsafe { element.CurrentNativeWindowHandle().ok()? },
+        };
+        if !native_editable(hwnd, self.foreground) {
+            return None;
+        }
         match &self.control {
             Control::NativeEdit(saved) => (*saved == hwnd).then_some(hwnd),
             Control::Automation(automation, element) => unsafe {
@@ -217,6 +317,34 @@ impl Target {
             },
         }
     }
+
+    fn insert_background_value(&self, text: &str) -> Result<()> {
+        self.check_available()?;
+        let Control::Automation(_, element) = &self.control else {
+            anyhow::bail!("original text field does not support background insertion");
+        };
+        let snapshot = self
+            .text_snapshot
+            .as_ref()
+            .context("original text selection is unavailable")?;
+        unsafe {
+            let value =
+                element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)?;
+            ensure!(
+                !value.CurrentIsReadOnly()?.as_bool(),
+                "original text field is read-only"
+            );
+            ensure!(
+                value.CurrentValue()? == snapshot.before,
+                "original text changed during transcription"
+            );
+            let updated =
+                BSTR::from(format!("{}{text}{}", snapshot.prefix, snapshot.suffix).as_str());
+            value
+                .SetValue(&updated)
+                .context("write to the original background text field")
+        }
+    }
 }
 
 pub fn insert(target: &Target, text: &str) -> Result<()> {
@@ -227,14 +355,14 @@ pub fn insert(target: &Target, text: &str) -> Result<()> {
         !text.contains('\0'),
         "recognized text contains a NUL character"
     );
-    target.check()?;
+    target.check_available()?;
     if let Some(hwnd) = target.native_edit() {
         let owner = OVERLAY_HWND.with(Cell::get);
         if let Some(clipboard) = ClipboardPaste::install(owner, text)? {
-            let result = target.check().and_then(|()| unsafe {
+            let result = target.check_available().and_then(|()| unsafe {
                 ensure!(
                     target.native_edit() == Some(hwnd),
-                    "focused text field changed"
+                    "original text field changed"
                 );
                 ensure!(clipboard.current(), "clipboard changed before paste");
                 let result = SendMessageTimeoutW(
@@ -252,6 +380,29 @@ pub fn insert(target: &Target, text: &str) -> Result<()> {
             clipboard.restore()?;
             return result;
         }
+        // EM_REPLACESEL is addressed to this exact Edit/RichEdit HWND and is
+        // marshalled by Windows across processes; it does not need keyboard focus.
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        target.check_available()?;
+        unsafe {
+            let result = SendMessageTimeoutW(
+                hwnd,
+                0x00C2,
+                WPARAM(1),
+                LPARAM(text.as_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                1000,
+                None,
+            );
+            ensure!(
+                result.0 != 0,
+                "original text field did not acknowledge insertion"
+            );
+        }
+        return Ok(());
+    }
+    if target.check().is_err() {
+        return target.insert_background_value(text);
     }
     // Virtual controls and rich clipboards: Unicode input leaves all clipboard
     // formats intact; SendInput serializes the batch with ordinary keyboard input.
@@ -944,7 +1095,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an interactive isolated Windows desktop with UI Automation"]
-    fn isolated_focus_switch_rejects_old_edit_in_same_window() -> Result<()> {
+    fn isolated_focus_switch_writes_original_edit_in_same_window() -> Result<()> {
         use std::sync::mpsc::{channel, sync_channel, SyncSender, TryRecvError};
 
         init()?;
@@ -958,6 +1109,7 @@ mod tests {
                 let _ = ShowWindow(parent.0, SW_SHOW);
                 let _ = SetForegroundWindow(parent.0);
                 let _ = SetFocus(Some(first.0));
+                SendMessageW(first.0, 0x00B1, Some(WPARAM(1)), Some(LPARAM(4)));
             }
             started.send(parent.0 .0 as usize)?;
             loop {
@@ -990,7 +1142,20 @@ mod tests {
                 "fixture lost foreground"
             );
             ensure!(target.check().is_err(), "stale target was accepted");
-            capture()?.check()
+            target.check_available()?;
+            let second = capture()?;
+            insert(&target, "声写")?;
+            second.check()?;
+            unsafe {
+                let original = target.native_edit().context("original native edit")?;
+                let other = second.native_edit().context("second native edit")?;
+                let mut text = [0; 64];
+                let len = GetWindowTextW(original, &mut text);
+                assert_eq!(String::from_utf16(&text[..len as usize])?, "A声写Z");
+                let len = GetWindowTextW(other, &mut text);
+                assert_eq!(String::from_utf16(&text[..len as usize])?, "AoldZ");
+            }
+            Ok(())
         })();
         drop(commands);
         worker

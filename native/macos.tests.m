@@ -159,8 +159,149 @@ static void test_overlay(void) {
     st_mac_release(raw);
 }
 
+// A separate AppKit process exposes real AX controls while remaining behind the
+// user's foreground app. No system key events or general clipboard writes occur.
+static int background_fixture(NSString *directory) {
+    st_mac_init();
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 400, 260)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    window.title = @"SayType background insertion test";
+    NSTextView *first = [[NSTextView alloc] initWithFrame:NSMakeRect(10, 150, 380, 90)];
+    first.string = @"左old右";
+    first.accessibilityIdentifier = @"original";
+    NSTextView *second = [[NSTextView alloc] initWithFrame:NSMakeRect(10, 50, 380, 90)];
+    second.string = @"另一个输入框";
+    second.accessibilityIdentifier = @"other";
+    NSTextField *plain = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 10, 380, 28)];
+    plain.stringValue = @"XoldY";
+    plain.accessibilityIdentifier = @"plain";
+    [window.contentView addSubview:first];
+    [window.contentView addSubview:second];
+    [window.contentView addSubview:plain];
+    [window orderBack:nil];
+    [window makeFirstResponder:first];
+    [first setSelectedRange:NSMakeRange(1, 3)];
+    [@"ready" writeToFile:[directory stringByAppendingPathComponent:@"ready"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 15;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        st_mac_pump();
+        NSString *commandPath = [directory stringByAppendingPathComponent:@"command"];
+        NSString *command = [NSString stringWithContentsOfFile:commandPath encoding:NSUTF8StringEncoding error:nil];
+        if (command) {
+            [NSFileManager.defaultManager removeItemAtPath:commandPath error:nil];
+            if ([command isEqual:@"plain"]) {
+                [window makeFirstResponder:plain];
+                [(NSTextView *)window.firstResponder setSelectedRange:NSMakeRange(1, 3)];
+            } else if ([command isEqual:@"other"]) {
+                [window makeFirstResponder:second];
+            } else if ([command isEqual:@"quit"]) {
+                return 0;
+            }
+            NSString *responder = window.firstResponder == first ? @"original"
+                : window.firstResponder == second ? @"other" : @"field-editor";
+            [responder writeToFile:[directory stringByAppendingPathComponent:@"responder"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            [command writeToFile:[directory stringByAppendingPathComponent:@"ack"]
+                atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        [NSThread sleepForTimeInterval:0.002];
+    }
+    return 1;
+}
+
+static id find_fixture_element(AXUIElementRef root, NSString *identifier, NSUInteger depth) {
+    if ([ax_attribute(root, CFSTR("AXIdentifier")) isEqual:identifier]) return (__bridge id)root;
+    if (depth == 0) return nil;
+    for (id child in ax_attribute(root, kAXChildrenAttribute)) {
+        id found = find_fixture_element((__bridge AXUIElementRef)child, identifier, depth - 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void fixture_command(NSString *directory, NSString *command) {
+    NSString *ack = [directory stringByAppendingPathComponent:@"ack"];
+    [NSFileManager.defaultManager removeItemAtPath:ack error:nil];
+    [command writeToFile:[directory stringByAppendingPathComponent:@"command"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        st_mac_pump();
+        NSString *value = [NSString stringWithContentsOfFile:ack encoding:NSUTF8StringEncoding error:nil];
+        if ([value isEqual:command]) return;
+        [NSThread sleepForTimeInterval:0.002];
+    }
+    require(NO, @"background fixture acknowledged command");
+}
+
+static void test_background_insertion(NSString *executable) {
+    if (!AXIsProcessTrusted()) {
+        puts("SKIP: background AX integration requires Accessibility permission");
+        return;
+    }
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    require([NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:NO
+        attributes:nil error:nil], @"create fixture command directory");
+    NSTask *fixture = [NSTask new];
+    fixture.executableURL = [NSURL fileURLWithPath:executable];
+    fixture.arguments = @[@"--background-fixture", directory];
+    pid_t foreground = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    NSInteger clipboard = NSPasteboard.generalPasteboard.changeCount;
+    require([fixture launchAndReturnError:nil], @"start background AX fixture");
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3;
+    while (![NSFileManager.defaultManager fileExistsAtPath:[directory stringByAppendingPathComponent:@"ready"]]
+           && NSProcessInfo.processInfo.systemUptime < deadline) st_mac_pump();
+    AXUIElementRef app = AXUIElementCreateApplication(fixture.processIdentifier);
+    AXUIElementSetMessagingTimeout(app, 0.5);
+    id first = find_fixture_element(app, @"original", 8);
+    id second = find_fixture_element(app, @"other", 8);
+    require(first != nil && second != nil, @"find both real background text views");
+    STTarget *target = [STTarget new];
+    target.element = first;
+    target.pid = fixture.processIdentifier;
+    remember_selection(target);
+    fixture_command(directory, @"other");
+    const char *error = st_mac_insert((__bridge void *)target, (const uint8_t *)"声写", strlen("声写"));
+    require(error == NULL, [NSString stringWithFormat:@"background text view insertion: %s", error ?: ""]);
+    require([ax_attribute((__bridge AXUIElementRef)first, kAXValueAttribute) isEqual:@"左声写右"],
+        @"replace selection in original background field");
+    require([ax_attribute((__bridge AXUIElementRef)second, kAXValueAttribute) isEqual:@"另一个输入框"],
+        @"leave the newly focused field unchanged");
+    fixture_command(directory, @"check");
+    require([[NSString stringWithContentsOfFile:[directory stringByAppendingPathComponent:@"responder"]
+        encoding:NSUTF8StringEncoding error:nil] isEqual:@"other"], @"preserve new field focus");
+
+    fixture_command(directory, @"plain");
+    id plain = find_fixture_element(app, @"plain", 8);
+    require(plain != nil, @"find plain text field");
+    target.element = plain;
+    remember_selection(target);
+    fixture_command(directory, @"other");
+    error = st_mac_insert((__bridge void *)target, (const uint8_t *)"声写", strlen("声写"));
+    require(error == NULL, [NSString stringWithFormat:@"background plain field insertion: %s", error ?: ""]);
+    require([ax_attribute((__bridge AXUIElementRef)plain, kAXValueAttribute) isEqual:@"X声写Y"],
+        [NSString stringWithFormat:@"plain field preserves selection (%ld,%ld; value=%@)",
+            target.selectionAtCapture.location, target.selectionAtCapture.length,
+            ax_attribute((__bridge AXUIElementRef)plain, kAXValueAttribute)]);
+    fixture_command(directory, @"check");
+    require([[NSString stringWithContentsOfFile:[directory stringByAppendingPathComponent:@"responder"]
+        encoding:NSUTF8StringEncoding error:nil] isEqual:@"other"], @"plain field write preserves focus");
+    require(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == foreground,
+        @"background insertion never activates the original app");
+    require(NSPasteboard.generalPasteboard.changeCount == clipboard, @"background insertion leaves clipboard intact");
+    [fixture terminate];
+    [fixture waitUntilExit];
+    require(background_insert(target, @"gone") != NULL, @"closed target cannot accept text");
+    CFRelease(app);
+    [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
+    puts("macOS background AX insertion, original selection, focus preservation, closed target: passed");
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
+        if (argc == 3 && strcmp(argv[1], "--background-fixture") == 0)
+            return background_fixture(@(argv[2]));
         if (argc == 3 && strcmp(argv[1], "--read-private-board") == 0) {
             NSPasteboard *board = [NSPasteboard pasteboardWithName:@(argv[2])];
             [NSApplication sharedApplication];
@@ -182,6 +323,7 @@ int main(int argc, const char **argv) {
         test_clipboard();
         test_lazy_paste(@(argv[0]));
         test_overlay();
+        test_background_insertion(@(argv[0]));
         puts("macOS hotkey dispatch, clipboard round trip, concurrent copy, cross-process insertion and selection replacement, overlay focus/position/meter: passed");
         return 0;
     }

@@ -55,7 +55,7 @@ cargo build --release --locked
 1. 编辑 JSON 配置，设置快捷键并选定识别插件。运行上面的启动命令，将 `--config` 指向自己的 JSON 文件。SayType 校验配置、注册快捷键后进入就绪状态，静默等待按键。
 2. 切到目标输入框，按住快捷键。SayType 记住当前获得键盘焦点的控件，启动系统默认麦克风。麦克风开始采集后，在**输入框所在屏幕的底部居中**显示录音浮层。浮层采用微信按住说话时那样的音量条，轻声时小幅起伏，大声时跳得更高，停顿时平滑回落。鼠标点击可穿过浮层，浮层的显示和收起都保留当前输入焦点。长按只产生一段录音。
 3. 松开快捷键时，录音结束，底部浮层在原位置切换为加载动画和「正在转写…」，SayType 将整段音频交给选定的插件。提示持续显示到转写结束，成功、空结果或失败都会收起；若录音意外中断或未配置识别插件，浮层也会关闭。
-4. 写入前再次核对焦点。如果仍是原可编辑控件，就在当前光标处插入，已有选区时替换选区。如果焦点已变、无法确认目标或已知写入受阻，SayType 将文字保存为日志目录下 `recovered/` 中的独立 UTF-8 文本文件，并把原因和文件路径记入日志。
+4. 结果始终交给按下快捷键时记住的原输入框。转写期间可以切换输入框或应用；原控件支持后台写入时，SayType 直接回填，保留你当前的焦点。仍在原输入框时使用当前光标或选区；切走后优先保留原控件的插入位置，控件丢失选区时使用录音开始时保存的选区和文本校验。原控件已关闭、不可编辑、不支持后台写入，或无法确认插入位置时，文字保存为日志目录下 `recovered/` 中的独立 UTF-8 文件，并记录原因和文件路径。
 
 CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入的状态变化，以及错误原因，统一写入运行日志文件。首版一次处理一段听写，识别期间再次按键时，SayType 继续处理当前听写，并在日志中记录忙碌状态。回到终端按 `Ctrl+C` 退出。修改配置后重新启动即可生效。
 
@@ -151,7 +151,7 @@ SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 
 | 配置与 CLI | 读取 JSON，校验快捷键和插件配置，管理一次听写从录音到写入的状态 |
 | 快捷键与录音 | 用 Rust 的 `global-hotkey` 接收按下和松开事件，用 `cpal` 采集系统默认麦克风并统一音频格式。从同一录音流计算短时音量，实时驱动 macOS 和 Windows 上的录音浮层；松键后在同一浮层显示转写状态 |
 | 语音转文字 | 调用讯飞流式听写、自定义 HTTP 服务、本地程序或音频 LLM，将结果或错误交回听写流程 |
-| 焦点检测与文字写入 | macOS 用 Accessibility API 查询焦点，Windows 优先用 UI Automation 查询焦点。接口不可用时，可通过窗口句柄核对标准 Win32 编辑框。macOS 优先模拟 `⌘V`，必要时通过可写的选区插入文本。Windows 对可精确定位的原生文本框使用系统粘贴消息，其他可确认的编辑控件使用 Unicode 输入。临时使用剪贴板时会检查其是否被用户更新，再决定是否恢复 |
+| 焦点检测与文字写入 | macOS 通过 Accessibility 保存原控件，后台回填使用可写选区或保留选区两侧内容的值更新；原控件仍有焦点时保留系统粘贴路径。Windows 使用原生编辑框句柄定向写入，其他后台控件通过 UI Automation ValuePattern 和捕获的文本选区回填，并检查原内容未变化。模拟按键只用于仍有焦点的原控件；临时使用剪贴板时保留并发复制保护 |
 
 macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音等依赖及实机验证确定。macOS 录音需要麦克风授权，跨应用定位和写入需要辅助功能授权。首次按键如出现授权提示，完成授权后松开并重新按住快捷键。Windows 录音受麦克风隐私设置控制，普通权限进程向管理员窗口模拟输入会受系统限制。[Apple 麦克风授权](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos) · [Apple 辅助功能授权](https://support.apple.com/guide/mac-help/mh43185/mac) · [Windows 输入权限限制](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)
 
@@ -159,6 +159,6 @@ macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音
 
 `cargo test --locked` 运行合成音频、讯飞鉴权与 WebSocket 回环、插件、听写流程和 CLI 静默模式测试。默认测试使用模拟音频。验证真实麦克风时，先授权，再运行 `cargo test --locked default_microphone_smoke -- --ignored`，短暂采样仅用于在内存中核验 WAV 格式。
 
-macOS 另提供 AppKit 集成测试，使用私有剪贴板和测试文本控件验证选区替换、并发复制和录音浮层。编译命令见 [native/macos.tests.m](native/macos.tests.m)。完整桌面验收可在目标编辑器中选中一段文字，按住说话并松开，确认音量条没有抢走焦点、结果替换了选区。再试一次，在识别期间切换输入框，检查日志中记录的结果文件。
+macOS 另提供 AppKit 集成测试，验证选区替换、并发复制和录音浮层；有辅助功能权限时，额外启动独立后台进程，验证文本区和单行输入框的回填、焦点保留及原控件关闭后的拒绝写入。编译命令见 [native/macos.tests.m](native/macos.tests.m)。桌面验收可在原输入框 A 开始听写，转写期间切到 B 或其他应用，确认文字写回 A，B 的内容和当前焦点不变；再关闭 A，检查日志中记录的恢复文件。
 
-Windows 的桌面集成测试可在独立测试桌面运行。`cargo test --locked isolated_focus_switch_rejects_old_edit_in_same_window -- --ignored` 验证在同一窗口切换输入框后拒绝向旧目标写入。`cargo test --locked isolated_native_paste_replaces_selection_and_preserves_new_copy -- --ignored` 使用该桌面的剪贴板验证中文选区替换与恢复，请使用空的测试剪贴板。
+Windows 的桌面集成测试可在独立测试桌面运行。`cargo test --locked isolated_focus_switch_writes_original_edit_in_same_window -- --ignored` 验证切到第二个输入框后，文字仍写入第一个输入框，并保留第二个输入框的内容和焦点。`cargo test --locked isolated_native_paste_replaces_selection_and_preserves_new_copy -- --ignored` 使用该桌面的剪贴板验证中文选区替换与恢复，请使用空的测试剪贴板。

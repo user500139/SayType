@@ -250,6 +250,8 @@ mod tests {
         starts: usize,
         meter: f32,
         inserted: Vec<String>,
+        inserted_targets: Vec<usize>,
+        target_unavailable: bool,
         unplugged: Arc<AtomicBool>,
     }
     impl Desktop for FakeDesktop {
@@ -272,15 +274,16 @@ mod tests {
             self.hides += 1;
         }
         fn insert(&mut self, target: &usize, text: &str) -> Result<()> {
-            anyhow::ensure!(*target == self.focused, "focus changed");
+            anyhow::ensure!(!self.target_unavailable, "original target is unavailable");
             self.inserted.push(text.into());
+            self.inserted_targets.push(*target);
             Ok(())
         }
     }
 
     #[test]
-    fn hotkey_to_plugin_to_original_focus_or_recovery_file() {
-        for switch_focus in [false, true] {
+    fn hotkey_to_plugin_to_original_target_or_recovery_file() {
+        for (switch_focus, target_unavailable) in [(false, false), (true, false), (true, true)] {
             let (respond, gate) = std::sync::mpsc::channel();
             let (addr, worker) = http_fixture_with_gate(200, r#"{"text":"听写内容"}"#, Some(gate));
             let provider = Provider::http(format!("http://{addr}").parse().unwrap(), None).unwrap();
@@ -302,6 +305,7 @@ mod tests {
             if switch_focus {
                 s.desktop.focused = 1;
             }
+            s.desktop.target_unavailable = target_unavailable;
             s.press();
             s.release();
             assert_eq!(s.desktop.starts, 1);
@@ -318,7 +322,12 @@ mod tests {
             }
             assert_eq!(s.desktop.shown, None);
             assert_eq!(worker.join().unwrap().1, crate::audio::fixture_wav());
-            if switch_focus {
+            assert_eq!(
+                s.desktop.focused,
+                usize::from(switch_focus),
+                "insertion must not steal focus"
+            );
+            if target_unavailable {
                 assert!(s.desktop.inserted.is_empty());
                 let file = fs::read_dir(dir.path().join("recovered"))
                     .unwrap()
@@ -329,6 +338,12 @@ mod tests {
                 assert_eq!(fs::read_to_string(file).unwrap(), "听写内容");
             } else {
                 assert_eq!(s.desktop.inserted, ["听写内容"]);
+                assert_eq!(
+                    s.desktop.inserted_targets,
+                    [0],
+                    "always write to the captured target"
+                );
+                assert!(!dir.path().join("recovered").exists());
             }
             assert!(!fs::read_to_string(dir.path().join("say-type.log"))
                 .unwrap()

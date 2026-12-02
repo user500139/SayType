@@ -134,7 +134,11 @@ impl Drop for PluginTree {
     }
 }
 
-async fn command(program: &str, args: &[String], wav: Vec<u8>) -> Result<(Vec<u8>, String)> {
+pub(crate) async fn command(
+    program: &str,
+    args: &[String],
+    input_data: Vec<u8>,
+) -> Result<(Vec<u8>, String)> {
     let mut process = Command::new(program);
     process
         .args(args)
@@ -156,14 +160,14 @@ async fn command(program: &str, args: &[String], wav: Vec<u8>) -> Result<(Vec<u8
     let mut tree = PluginTree(
         wrapped
             .spawn()
-            .with_context(|| format!("启动本地语音插件 {program}"))?,
+            .with_context(|| format!("启动本地插件 {program}"))?,
     );
     let mut input = tree.0.stdin().take().context("插件标准输入不可用")?;
     let output = tree.0.stdout().take().context("插件标准输出不可用")?;
     let errors = tree.0.stderr().take().context("插件标准错误不可用")?;
     let write_input = async move {
         // A process reporting a configuration error may exit without consuming its input.
-        let result = input.write_all(&wav).await;
+        let result = input.write_all(&input_data).await;
         drop(input);
         Ok::<_, anyhow::Error>(result)
     };
@@ -174,7 +178,7 @@ async fn command(program: &str, args: &[String], wav: Vec<u8>) -> Result<(Vec<u8
         async { Ok(tree.wait_for_leader().await?) }
     )?;
     let diagnostic = String::from_utf8_lossy(&stderr).trim().to_owned();
-    ensure!(status.success(), "本地语音插件退出 {status}: {diagnostic}");
+    ensure!(status.success(), "本地插件退出 {status}: {diagnostic}");
     write_result.context("写入插件标准输入失败")?;
     Ok((stdout, diagnostic))
 }

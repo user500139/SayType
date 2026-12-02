@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn st_mac_insert(target: *mut c_void, text: *const u8, length: usize) -> *const c_char;
     fn st_mac_release(object: *mut c_void);
     fn st_mac_overlay_new() -> *mut c_void;
-    fn st_mac_overlay_show(overlay: *mut c_void, target: *mut c_void, transcribing: bool);
+    fn st_mac_overlay_show(overlay: *mut c_void, target: *mut c_void, state: u32);
     fn st_mac_overlay_level(overlay: *mut c_void, level: f32);
     fn st_mac_overlay_hide(overlay: *mut c_void);
 }
@@ -80,9 +80,12 @@ impl Overlay {
 
     pub fn show(&mut self, target: Option<&Target>, state: OverlayState) {
         let target = target.map_or(ptr::null_mut(), |t| t.0.as_ptr());
-        unsafe {
-            st_mac_overlay_show(self.0.as_ptr(), target, state == OverlayState::Transcribing)
+        let state = match state {
+            OverlayState::Recording => 0,
+            OverlayState::Transcribing => 1,
+            OverlayState::Translating => 2,
         };
+        unsafe { st_mac_overlay_show(self.0.as_ptr(), target, state) };
     }
 
     pub fn level(&mut self, level: f32) {

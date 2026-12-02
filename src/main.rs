@@ -6,11 +6,12 @@ mod provider;
 mod session;
 mod shortcut;
 mod storage;
+mod translation;
 mod xfyun;
 
 use anyhow::{bail, Context, Result};
 use global_hotkey::HotKeyState;
-use session::{Desktop, Microphone, OverlayState, Session};
+use session::{Desktop, Microphone, Mode, OverlayState, Session};
 use std::{
     env,
     path::PathBuf,
@@ -101,18 +102,30 @@ fn run(config: config::Config, storage: &mut Storage) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let signal = Arc::clone(&running);
     ctrlc::set_handler(move || signal.store(false, Ordering::Release)).context("注册退出信号")?;
-    let _shortcut_lock = storage.claim_shortcut(config.hotkey.id())?;
+    let mut keys = vec![(Mode::Transcription, config.hotkey)];
+    if let Some(translation) = &config.translation {
+        keys.push((Mode::Translation, translation.hotkey));
+    }
+    let _shortcut_locks = keys
+        .iter()
+        .map(|(_, key)| storage.claim_shortcut(key.id()))
+        .collect::<Result<Vec<_>>>()?;
     platform::init()?;
     let overlay = platform::Overlay::new()?;
-    let mut shortcut = shortcut::Shortcut::register(config.hotkey)?;
-    let mut session = Session::new(LiveDesktop(overlay), storage.duplicate()?, config.provider)?;
+    let mut shortcut = shortcut::Shortcut::register(&keys)?;
+    let mut session = Session::new(
+        LiveDesktop(overlay),
+        storage.duplicate()?,
+        config.provider,
+        config.translation.map(|c| c.service),
+    )?;
     storage.log("就绪");
     while running.load(Ordering::Acquire) {
         platform::pump();
-        while let Some(event) = shortcut.next() {
+        while let Some((mode, event)) = shortcut.next() {
             match event {
-                HotKeyState::Pressed => session.press(),
-                HotKeyState::Released => session.release(),
+                HotKeyState::Pressed => session.press(mode),
+                HotKeyState::Released => session.release(mode),
             }
         }
         session.tick();

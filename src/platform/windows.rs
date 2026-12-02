@@ -620,6 +620,7 @@ thread_local! {
     static OVERLAY_HWND: Cell<HWND> = Cell::new(HWND::default());
     static BARS: Cell<[f32; BAR_COUNT]> = const { Cell::new([0.0; BAR_COUNT]) };
     static SPINNER_STEP: Cell<Option<u8>> = const { Cell::new(None) };
+    static OVERLAY_STATE: Cell<OverlayState> = const { Cell::new(OverlayState::Recording) };
 }
 
 pub struct Overlay {
@@ -692,7 +693,8 @@ impl Overlay {
                 foreground
             };
             let dpi = GetDpiForWindow(dpi_window).max(96) as i32;
-            let transcribing = state == OverlayState::Transcribing;
+            let transcribing = state != OverlayState::Recording;
+            OVERLAY_STATE.set(state);
             let width = if transcribing { 152 } else { 112 } * dpi / 96;
             let height = 40 * dpi / 96;
             let mut previous = RECT::default();
@@ -859,7 +861,12 @@ unsafe fn paint_transcribing(dc: HDC, rect: RECT, step: u8) {
         let previous_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0x00FFFFFF));
-        let mut text: Vec<u16> = "正在转写…".encode_utf16().collect();
+        let label = if OVERLAY_STATE.get() == OverlayState::Translating {
+            "正在翻译…"
+        } else {
+            "正在转写…"
+        };
+        let mut text: Vec<u16> = label.encode_utf16().collect();
         let mut text_rect = RECT::default();
         DrawTextW(dc, &mut text, &mut text_rect, DT_CALCRECT | DT_SINGLELINE);
         let spinner_width = 16 * height / 40;
@@ -946,6 +953,13 @@ mod tests {
             assert_eq!(SPINNER_STEP.with(Cell::get), Some(0));
             SendMessageW(overlay.window, WM_TIMER, Some(WPARAM(SPINNER_TIMER)), None);
             assert_eq!(SPINNER_STEP.with(Cell::get), Some(1));
+            overlay.show(None, OverlayState::Translating);
+            let mut translating = RECT::default();
+            GetWindowRect(overlay.window, &mut translating)?;
+            assert_eq!(transcribing, translating);
+            assert_eq!(OVERLAY_STATE.get(), OverlayState::Translating);
+            assert_eq!(SPINNER_STEP.with(Cell::get), Some(0));
+            assert_ne!(GetForegroundWindow(), overlay.window);
             overlay.hide();
             assert!(!IsWindowVisible(overlay.window).as_bool());
             assert_eq!(SPINNER_STEP.with(Cell::get), None);

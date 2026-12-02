@@ -1,0 +1,45 @@
+{
+  "hotkey": "Ctrl+Shift+Space",
+  "transcription": {
+    "active": "openrouter-mimo",
+    "providers": {
+      "openrouter-mimo": {
+        "type": "llm",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "xiaomi/mimo-v2.6-flash"
+      },
+      "xfyun": {
+        "type": "xfyun"
+      }
+    }
+  },
+  "translation": {
+    "hotkey": "Ctrl+Shift+T",
+    "source_language": "auto",
+    "target_language": "en",
+    "active": "openrouter",
+    "providers": {
+      "openrouter": {
+        "type": "llm",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "upstage/solar-mini-4-5"
+      },
+      "http": {
+        "type": "http",
+        "url": "http://127.0.0.1:8080/translate"
+      },
+      "local": {
+        "type": "command",
+        "program": "python3",
+        "args": [
+          "plugins/argos_translate.py"
+        ]
+      },
+      "openrouter-free": {
+        "type": "llm",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "model": "baidu/ernie-5.5-flash-preview:free"
+      }
+    }
+  }
+}

@@ -399,7 +399,7 @@ static const NSUInteger STBars = 11;
 }
 - (void)resetMeter;
 - (void)acceptLevel:(float)value;
-- (void)setTranscribing:(BOOL)transcribing;
+- (void)setState:(uint32_t)state;
 - (void)advanceSpinner;
 @end
 
@@ -412,12 +412,15 @@ static const NSUInteger STBars = 11;
         _statusLabel.textColor = NSColor.whiteColor;
         [_statusLabel sizeToFit];
         [self addSubview:_statusLabel];
-        [self setTranscribing:NO];
+        [self setState:0];
     }
     return self;
 }
-- (void)setTranscribing:(BOOL)transcribing {
+- (void)setState:(uint32_t)state {
+    BOOL transcribing = state != 0;
     _transcribing = transcribing;
+    _statusLabel.stringValue = state == 2 ? @"正在翻译…" : @"正在转写…";
+    [_statusLabel sizeToFit];
     [_spinnerTimer invalidate];
     _spinnerTimer = nil;
     _spinnerStep = 0;
@@ -511,7 +514,7 @@ void *st_mac_overlay_new(void) {
     }
 }
 
-void st_mac_overlay_show(void *raw, void *focus, bool transcribing) {
+void st_mac_overlay_show(void *raw, void *focus, uint32_t state) {
     @autoreleasepool {
         STAudioPanel *panel = (__bridge STAudioPanel *)raw;
         CGFloat center, bottom;
@@ -528,11 +531,11 @@ void st_mac_overlay_show(void *raw, void *focus, bool transcribing) {
             center = NSMidX(screen.visibleFrame);
             bottom = NSMinY(screen.visibleFrame) + 18;
         }
-        CGFloat width = transcribing ? 144 : 104;
+        CGFloat width = state != 0 ? 144 : 104;
         [panel setFrame:NSMakeRect(round(center - width / 2), bottom, width, 34) display:NO];
         STAudioView *view = (STAudioView *)panel.contentView;
         [view resetMeter];
-        [view setTranscribing:transcribing];
+        [view setState:state];
         [panel orderFrontRegardless];
     }
 }
@@ -547,7 +550,7 @@ void st_mac_overlay_level(void *raw, float level) {
 void st_mac_overlay_hide(void *raw) {
     @autoreleasepool {
         STAudioPanel *panel = (__bridge STAudioPanel *)raw;
-        [(STAudioView *)panel.contentView setTranscribing:NO];
+        [(STAudioView *)panel.contentView setState:0];
         [panel orderOut:nil];
     }
 }

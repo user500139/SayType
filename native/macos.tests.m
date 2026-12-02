@@ -149,6 +149,15 @@ static void test_overlay(void) {
         @"spinner animates while waiting without microphone samples");
     after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     require(before == getpid() || after != getpid(), @"transcribing did not steal input focus");
+    NSRect transcribingFrame = panel.frame;
+    st_mac_overlay_show(raw, NULL, 2);
+    st_mac_pump();
+    require(panel.visible && !panel.keyWindow && NSEqualRects(panel.frame, transcribingFrame),
+        @"translation keeps the same nonactivating panel and position");
+    require(!label.hidden && [label.stringValue isEqual:@"正在翻译…"]
+        && [[meter valueForKey:@"spinnerTimer"] isValid], @"translation shows its own label and spinner");
+    require(NSContainsRect(meter.bounds, label.frame), @"translation label fits");
+    spinner = [meter valueForKey:@"spinnerTimer"];
     st_mac_overlay_hide(raw);
     require(!panel.visible && !spinner.valid, @"hide panel and stop animation on completion");
     st_mac_overlay_show(raw, (__bridge void *)target, false);

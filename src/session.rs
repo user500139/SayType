@@ -1,6 +1,7 @@
 use crate::{
     provider::{Output, Provider},
     storage::Storage,
+    translation::Translation,
 };
 use anyhow::Result;
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -16,6 +17,13 @@ pub trait Microphone {
 pub enum OverlayState {
     Recording,
     Transcribing,
+    Translating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Transcription,
+    Translation,
 }
 
 pub trait Desktop {
@@ -31,12 +39,19 @@ pub trait Desktop {
 enum Phase<T> {
     Ready,
     Recording {
+        mode: Mode,
         target: Option<T>,
         mic: Box<dyn Microphone>,
         visible: bool,
     },
     Recognizing {
+        mode: Mode,
         target: Option<T>,
+        task: JoinHandle<Result<Output>>,
+    },
+    Translating {
+        target: Option<T>,
+        source: String,
         task: JoinHandle<Result<Output>>,
     },
 }
@@ -45,13 +60,19 @@ pub struct Session<D: Desktop> {
     desktop: D,
     storage: Storage,
     provider: Option<Provider>,
+    translation: Option<Translation>,
     runtime: Runtime,
     phase: Phase<D::Target>,
-    held: bool,
+    held: [bool; 2],
 }
 
 impl<D: Desktop> Session<D> {
-    pub fn new(desktop: D, storage: Storage, provider: Option<Provider>) -> Result<Self> {
+    pub fn new(
+        desktop: D,
+        storage: Storage,
+        provider: Option<Provider>,
+        translation: Option<Translation>,
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -60,19 +81,24 @@ impl<D: Desktop> Session<D> {
             desktop,
             storage,
             provider,
+            translation,
             runtime,
             phase: Phase::Ready,
-            held: false,
+            held: [false; 2],
         })
     }
 
-    pub fn press(&mut self) {
-        if self.held {
+    pub fn press(&mut self, mode: Mode) {
+        if self.held[mode as usize] {
             return;
         }
-        self.held = true;
+        self.held[mode as usize] = true;
         if !matches!(self.phase, Phase::Ready) {
             self.storage.log("忙碌，继续当前听写");
+            return;
+        }
+        if mode == Mode::Translation && (self.translation.is_none() || self.provider.is_none()) {
+            self.storage.log("未配置转译功能");
             return;
         }
         // Opening a device can take time. Queue it before asking the foreground
@@ -92,18 +118,21 @@ impl<D: Desktop> Session<D> {
             })
             .ok();
         self.phase = Phase::Recording {
+            mode,
             target,
             mic,
             visible: false,
         };
     }
 
-    pub fn release(&mut self) {
-        self.held = false;
-        if !matches!(self.phase, Phase::Recording { .. }) {
+    pub fn release(&mut self, released_mode: Mode) {
+        self.held[released_mode as usize] = false;
+        if !matches!(self.phase, Phase::Recording { mode, .. } if mode == released_mode) {
             return;
         }
-        let Phase::Recording { target, mic, .. } = std::mem::replace(&mut self.phase, Phase::Ready)
+        let Phase::Recording {
+            mode, target, mic, ..
+        } = std::mem::replace(&mut self.phase, Phase::Ready)
         else {
             unreachable!()
         };
@@ -123,7 +152,7 @@ impl<D: Desktop> Session<D> {
             let task = self
                 .runtime
                 .spawn(async move { provider.transcribe(wav).await });
-            self.phase = Phase::Recognizing { target, task };
+            self.phase = Phase::Recognizing { mode, target, task };
         } else {
             self.desktop.hide();
             self.storage.log("未配置语音插件，已结束本次录音");
@@ -137,6 +166,7 @@ impl<D: Desktop> Session<D> {
                 target,
                 mic,
                 visible,
+                ..
             } => {
                 if let Some(error) = mic.error() {
                     self.desktop.hide();
@@ -152,16 +182,23 @@ impl<D: Desktop> Session<D> {
                 }
                 return;
             }
-            Phase::Recognizing { task, .. } if !task.is_finished() => return,
-            Phase::Recognizing { .. } => {}
+            Phase::Recognizing { task, .. } | Phase::Translating { task, .. }
+                if !task.is_finished() =>
+            {
+                return
+            }
+            Phase::Recognizing { .. } | Phase::Translating { .. } => {}
         }
-        let Phase::Recognizing { target, task } = std::mem::replace(&mut self.phase, Phase::Ready)
-        else {
-            unreachable!()
+        let (target, task, mode, source) = match std::mem::replace(&mut self.phase, Phase::Ready) {
+            Phase::Recognizing { target, task, mode } => (target, task, mode, None),
+            Phase::Translating {
+                target,
+                task,
+                source,
+            } => (target, task, Mode::Translation, Some(source)),
+            _ => unreachable!(),
         };
-        // Every completion path (including empty output and provider failures)
-        // ends the busy indicator before attempting to insert the result.
-        self.desktop.hide();
+        let operation = if source.is_some() { "翻译" } else { "识别" };
         let result = self
             .runtime
             .block_on(task)
@@ -172,29 +209,61 @@ impl<D: Desktop> Session<D> {
                 if !output.diagnostics.is_empty() {
                     self.storage.log(&format!("插件: {}", output.diagnostics));
                 }
-                if output.text.is_empty() {
-                    self.storage.log("识别完成，结果为空");
+                if output.text.trim().is_empty() {
+                    self.desktop.hide();
+                    self.storage.log(&format!("{operation}完成，结果为空"));
                     return;
                 }
-                self.storage.log("识别完成");
+                self.storage.log(&format!("{operation}完成"));
+                if mode == Mode::Translation && source.is_none() {
+                    // Keep the same captured target throughout both stages.
+                    // The recognized source stays available if translation fails.
+                    let translator = self
+                        .translation
+                        .clone()
+                        .expect("translation configured at press");
+                    self.desktop
+                        .show(target.as_ref(), OverlayState::Translating);
+                    self.storage.log("开始翻译");
+                    let text = output.text.clone();
+                    let task = self
+                        .runtime
+                        .spawn(async move { translator.translate(&text).await });
+                    self.phase = Phase::Translating {
+                        target,
+                        source: output.text,
+                        task,
+                    };
+                    return;
+                }
+                self.desktop.hide();
                 let inserted = target
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("说话时未确认原输入框"))
                     .and_then(|target| self.desktop.insert(target, &output.text));
                 match inserted {
                     Ok(()) => self.storage.log("文字已交给目标控件"),
-                    Err(reason) => match self.storage.recover(&output.text) {
-                        Ok(path) => self.storage.log(&format!(
-                            "未确认写入: {reason:#}；可取回 {}",
-                            path.display()
-                        )),
-                        Err(e) => self
-                            .storage
-                            .log(&format!("未确认写入: {reason:#}；保存结果失败: {e:#}")),
-                    },
+                    Err(reason) => self.recover(&output.text, &format!("未确认写入: {reason:#}")),
                 }
             }
-            Err(e) => self.storage.log(&format!("识别失败: {e:#}")),
+            Err(e) => {
+                self.desktop.hide();
+                let reason = format!("{operation}失败: {e:#}");
+                if let Some(source) = source {
+                    self.recover(&source, &format!("{reason}；保留转写原文"));
+                } else {
+                    self.storage.log(&reason);
+                }
+            }
+        }
+    }
+
+    fn recover(&mut self, text: &str, reason: &str) {
+        match self.storage.recover(text) {
+            Ok(path) => self
+                .storage
+                .log(&format!("{reason}；可取回 {}", path.display())),
+            Err(e) => self.storage.log(&format!("{reason}；保存结果失败: {e:#}")),
         }
     }
 }
@@ -202,9 +271,16 @@ impl<D: Desktop> Session<D> {
 impl<D: Desktop> Drop for Session<D> {
     fn drop(&mut self) {
         self.desktop.hide();
-        if let Phase::Recognizing { task, .. } = &mut self.phase {
-            task.abort();
-            let _ = self.runtime.block_on(task);
+        match &mut self.phase {
+            Phase::Recognizing { task, .. } | Phase::Translating { task, .. } => {
+                task.abort();
+                let _ = self.runtime.block_on(task);
+            }
+            _ => {}
+        }
+        if let Phase::Translating { source, .. } = std::mem::replace(&mut self.phase, Phase::Ready)
+        {
+            self.recover(&source, "翻译中断；保留转写原文");
         }
         self.storage.log("退出");
     }
@@ -281,6 +357,201 @@ mod tests {
         }
     }
 
+    fn wait_until(s: &mut Session<FakeDesktop>, done: impl Fn(&Phase<usize>) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&s.phase) {
+            assert!(
+                Instant::now() < deadline,
+                "session did not reach expected phase"
+            );
+            s.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn recovered(dir: &std::path::Path) -> String {
+        let files: Vec<_> = fs::read_dir(dir.join("recovered")).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap()
+    }
+
+    #[test]
+    fn translation_keeps_original_target_across_both_delayed_stages() {
+        for target_unavailable in [false, true] {
+            let (asr_send, asr_gate) = std::sync::mpsc::channel();
+            let (asr_addr, asr_server) =
+                http_fixture_with_gate(200, r#"{"text":"明天开会。"}"#, Some(asr_gate));
+            let (translate_send, translate_gate) = std::sync::mpsc::channel();
+            let (translate_addr, translate_server) = http_fixture_with_gate(
+                200,
+                r#"{"text":"Meeting tomorrow."}"#,
+                Some(translate_gate),
+            );
+            let translator = crate::translation::Translator::http(
+                format!("http://{translate_addr}").parse().unwrap(),
+                None,
+            )
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Session::new(
+                FakeDesktop::default(),
+                Storage::at(dir.path()).unwrap(),
+                Some(Provider::http(format!("http://{asr_addr}").parse().unwrap(), None).unwrap()),
+                Some(Translation::new("auto".into(), "en".into(), translator).unwrap()),
+            )
+            .unwrap();
+            s.press(Mode::Translation);
+            s.tick();
+            s.press(Mode::Transcription);
+            s.release(Mode::Transcription);
+            assert!(
+                matches!(
+                    s.phase,
+                    Phase::Recording {
+                        mode: Mode::Translation,
+                        ..
+                    }
+                ),
+                "the other shortcut cannot end recording"
+            );
+            s.release(Mode::Translation);
+            assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
+            s.desktop.focused = 1;
+            asr_send.send(()).unwrap();
+            wait_until(&mut s, |p| matches!(p, Phase::Translating { .. }));
+            assert_eq!(s.desktop.shown, Some(OverlayState::Translating));
+            assert!(
+                s.desktop.inserted.is_empty(),
+                "source text must not be typed before translation"
+            );
+            assert_eq!(s.desktop.hides, 0, "spinner stays visible between stages");
+            s.desktop.focused = 2;
+            s.desktop.target_unavailable = target_unavailable;
+            for mode in [Mode::Transcription, Mode::Translation] {
+                s.press(mode);
+                s.release(mode);
+                s.tick();
+                assert_eq!(s.desktop.shown, Some(OverlayState::Translating));
+            }
+            assert_eq!(s.desktop.starts, 1);
+            translate_send.send(()).unwrap();
+            wait_until(&mut s, |p| matches!(p, Phase::Ready));
+            assert_eq!(s.desktop.shown, None);
+            assert_eq!(s.desktop.focused, 2);
+            if target_unavailable {
+                assert!(s.desktop.inserted.is_empty());
+                assert_eq!(recovered(dir.path()), "Meeting tomorrow.");
+            } else {
+                assert_eq!(s.desktop.inserted, ["Meeting tomorrow."]);
+                assert_eq!(s.desktop.inserted_targets, [0]);
+            }
+            assert_eq!(asr_server.join().unwrap().1, crate::audio::fixture_wav());
+            let payload: serde_json::Value =
+                serde_json::from_slice(&translate_server.join().unwrap().1).unwrap();
+            assert_eq!(payload["text"], "明天开会。");
+            assert_eq!(payload["target_language"], "en");
+            let log = fs::read_to_string(dir.path().join("say-type.log")).unwrap();
+            assert!(!log.contains("明天开会") && !log.contains("Meeting tomorrow"));
+            s.press(Mode::Transcription);
+            s.tick();
+            assert_eq!(
+                s.desktop.starts, 2,
+                "both shortcuts are reusable after completion"
+            );
+        }
+    }
+
+    #[test]
+    fn translation_failure_preserves_source_without_typing_it() {
+        for (status, response) in [(429, r#"{"error":"busy"}"#), (200, r#"{"text":""}"#)] {
+            let (asr_addr, asr_server) = http_fixture(200, r#"{"text":"请保留这句原文。"}"#);
+            let (addr, server) = http_fixture(status, response);
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Session::new(
+                FakeDesktop::default(),
+                Storage::at(dir.path()).unwrap(),
+                Some(Provider::http(format!("http://{asr_addr}").parse().unwrap(), None).unwrap()),
+                Some(
+                    Translation::new(
+                        "zh".into(),
+                        "en".into(),
+                        crate::translation::Translator::http(
+                            format!("http://{addr}").parse().unwrap(),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+            s.press(Mode::Translation);
+            s.release(Mode::Translation);
+            wait_until(&mut s, |p| matches!(p, Phase::Ready));
+            assert_eq!(s.desktop.shown, None);
+            assert!(s.desktop.inserted.is_empty());
+            assert_eq!(recovered(dir.path()), "请保留这句原文。");
+            let log = fs::read_to_string(dir.path().join("say-type.log")).unwrap();
+            assert!(log.contains("翻译失败") && !log.contains("请保留这句原文"));
+            asr_server.join().unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn regular_transcription_and_empty_speech_do_not_call_translation() {
+        for (mode, source, expected) in [
+            (
+                Mode::Transcription,
+                r#"{"text":"原文"}"#,
+                vec!["原文".to_owned()],
+            ),
+            (Mode::Translation, r#"{"text":"  "}"#, vec![]),
+        ] {
+            let (addr, server) = http_fixture(200, source);
+            let dir = tempfile::tempdir().unwrap();
+            let translator = crate::translation::Translator::Command {
+                program: "nonexistent-must-not-be-called".into(),
+                args: vec![],
+            };
+            let mut s = Session::new(
+                FakeDesktop::default(),
+                Storage::at(dir.path()).unwrap(),
+                Some(Provider::http(format!("http://{addr}").parse().unwrap(), None).unwrap()),
+                Some(Translation::new("auto".into(), "en".into(), translator).unwrap()),
+            )
+            .unwrap();
+            s.press(mode);
+            s.release(mode);
+            wait_until(&mut s, |p| matches!(p, Phase::Ready));
+            assert_eq!(s.desktop.inserted, expected);
+            assert!(!dir.path().join("recovered").exists());
+            assert!(!fs::read_to_string(dir.path().join("say-type.log"))
+                .unwrap()
+                .contains("开始翻译"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_during_translation_preserves_recognized_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(
+            FakeDesktop::default(),
+            Storage::at(dir.path()).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        s.phase = Phase::Translating {
+            target: Some(0),
+            source: "已转写但未翻译。".into(),
+            task: s.runtime.spawn(std::future::pending()),
+        };
+        drop(s);
+        assert_eq!(recovered(dir.path()), "已转写但未翻译。");
+    }
+
     #[test]
     fn hotkey_to_plugin_to_original_target_or_recovery_file() {
         for (switch_focus, target_unavailable) in [(false, false), (true, false), (true, true)] {
@@ -292,22 +563,23 @@ mod tests {
                 FakeDesktop::default(),
                 Storage::at(dir.path()).unwrap(),
                 Some(provider),
+                None,
             )
             .unwrap();
-            s.press();
-            s.press();
+            s.press(Mode::Transcription);
+            s.press(Mode::Transcription);
             s.tick();
             assert_eq!(s.desktop.shown, Some(OverlayState::Recording));
             assert_eq!(s.desktop.meter, 0.7);
-            s.release();
+            s.release(Mode::Transcription);
             assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
             assert_eq!(s.desktop.hides, 0, "switch state without hiding the panel");
             if switch_focus {
                 s.desktop.focused = 1;
             }
             s.desktop.target_unavailable = target_unavailable;
-            s.press();
-            s.release();
+            s.press(Mode::Transcription);
+            s.release(Mode::Transcription);
             assert_eq!(s.desktop.starts, 1);
             for _ in 0..5 {
                 s.tick();
@@ -358,18 +630,19 @@ mod tests {
             FakeDesktop::default(),
             Storage::at(dir.path()).unwrap(),
             None,
+            None,
         )
         .unwrap();
-        s.press();
+        s.press(Mode::Transcription);
         s.tick();
         s.desktop.unplugged.store(true, Ordering::Relaxed);
         s.tick();
         assert_eq!(s.desktop.shown, None);
-        s.release();
+        s.release(Mode::Transcription);
         s.desktop.unplugged.store(false, Ordering::Relaxed);
-        s.press();
+        s.press(Mode::Transcription);
         s.tick();
-        s.release();
+        s.release(Mode::Transcription);
         assert_eq!(s.desktop.starts, 2);
         assert!(matches!(s.phase, Phase::Ready));
         assert!(s.desktop.inserted.is_empty());
@@ -386,11 +659,12 @@ mod tests {
                 FakeDesktop::default(),
                 Storage::at(dir.path()).unwrap(),
                 Some(provider),
+                None,
             )
             .unwrap();
-            s.press();
+            s.press(Mode::Transcription);
             // A quick release can reach transcription before the first meter tick.
-            s.release();
+            s.release(Mode::Transcription);
             assert_eq!(s.desktop.shown, Some(OverlayState::Transcribing));
             let deadline = Instant::now() + Duration::from_secs(5);
             while !matches!(s.phase, Phase::Ready) {
@@ -401,7 +675,7 @@ mod tests {
             worker.join().unwrap();
             assert_eq!(s.desktop.shown, None);
             assert!(s.desktop.inserted.is_empty());
-            s.press();
+            s.press(Mode::Transcription);
             s.tick();
             assert_eq!(s.desktop.shown, Some(OverlayState::Recording));
         }
@@ -414,12 +688,13 @@ mod tests {
             FakeDesktop::default(),
             Storage::at(dir.path()).unwrap(),
             Some(Provider::Xfyun),
+            None,
         )
         .unwrap();
-        s.press();
+        s.press(Mode::Transcription);
         s.tick();
         s.desktop.unplugged.store(true, Ordering::Relaxed);
-        s.release();
+        s.release(Mode::Transcription);
         assert_eq!(s.desktop.shown, None);
         assert!(matches!(s.phase, Phase::Ready));
     }

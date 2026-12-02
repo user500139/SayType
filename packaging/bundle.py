@@ -62,7 +62,8 @@ def main():
                 add(archive, "config.json", config)
                 add(archive, "xfyun.example.json", template)
                 add(archive, "使用说明.txt", (PACKAGING / platform / "使用说明.txt").read_bytes())
-                for name in ("docs/使用说明.md", "plugins/local_gpt_audio.py",
+                for name in ("docs/使用说明.md", "docs/转译.md", "translation.example.json",
+                             "plugins/argos_translate.py", "plugins/local_gpt_audio.py",
                              "plugins/local-gpt-audio.example.json"):
                     add(archive, name, (PROJECT / name).read_bytes())
                 add(archive, "README.md", guide)

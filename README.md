@@ -4,6 +4,8 @@
 
 SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把光标放在正在使用的编辑器、浏览器或聊天窗口中，按住全局快捷键说话，松开后，SayType 将识别出的文字插入光标处。默认使用科大讯飞的流式语音听写 API 识别普通话，也可以切换到自定义 HTTP 服务、本地可执行程序或支持音频输入的 LLM。
 
+支持两种独立快捷键：**转写**保留原语言，**转译**在识别后翻译成目标语言，默认英文。翻译可独立选择 HTTP、文本 LLM 或本地命令。已有配置保持原行为；增加 `"translation": {}` 即可启用默认转译。[转译配置与独立插件协议](docs/转译.md)
+
 ## 使用预编译发行包
 
 首次安装、配置识别器和试用听写的操作见[中文使用说明](docs/使用说明.md)。
@@ -144,6 +146,14 @@ SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 
 
 `llm` 使用 Chat Completions 协议。SayType 用 `application/json` 向配置的端点发送模型 ID 和一条用户消息，消息中含 `input_audio`（WAV 的 Base64 编码）及转写指令。请求指定文字输出，并按录音时长设置 `max_tokens`。使用 MiMo 时会另外发送 `"reasoning": {"enabled": false}`。服务正常完成后，SayType 从 `choices[0].message.content` 取出转写文本，空文本跳过写入。使用远端端点时，该服务会收到完整录音。
 
+## 语音转译
+
+在配置最外层加入 `"translation": {"hotkey": "Ctrl+Shift+T", "target_language": "en"}`，保存并重启。转译键默认 **Ctrl+Shift+T**，目标语言省略时也为 **英文**。松键后先显示「正在转写…」，再显示「正在翻译…」，最终只把译文写回原输入框。翻译失败时将原文保存到恢复文件。
+
+默认使用本地 OpenRouter Key 调用低价文本模型 `upstage/solar-mini-4-5`；2026-12-02 核实价格为每百万输入 token $0.01、输出 token $0.04，语音识别阶段仍独立计费。示例另保留免费模型选项，免费端点实测遇到共享额度限流，故未作为默认。[当前模型价格](https://openrouter.ai/upstage/solar-mini-4-5)
+
+[完整配置示例](translation.example.json)包含 `http`、`llm`、`command` 三种翻译实现。[转译说明](docs/转译.md)提供密钥路径、目标语言配置、独立 JSON 协议及本地 Argos 翻译示例。
+
 ## 模块与平台适配
 
 | 模块 | 职责与首版选型 |
@@ -151,6 +161,7 @@ SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 
 | 配置与 CLI | 读取 JSON，校验快捷键和插件配置，管理一次听写从录音到写入的状态 |
 | 快捷键与录音 | 用 Rust 的 `global-hotkey` 接收按下和松开事件，用 `cpal` 采集系统默认麦克风并统一音频格式。从同一录音流计算短时音量，实时驱动 macOS 和 Windows 上的录音浮层；松键后在同一浮层显示转写状态 |
 | 语音转文字 | 调用讯飞流式听写、自定义 HTTP 服务、本地程序或音频 LLM，将结果或错误交回听写流程 |
+| 文字翻译 | 独立的 `Translate` 接口和翻译协议，通过 HTTP、文本 LLM 或本地命令将原文翻译成配置的目标语言 |
 | 焦点检测与文字写入 | macOS 通过 Accessibility 保存原控件，后台回填使用可写选区或保留选区两侧内容的值更新；原控件仍有焦点时保留系统粘贴路径。Windows 使用原生编辑框句柄定向写入，其他后台控件通过 UI Automation ValuePattern 和捕获的文本选区回填，并检查原内容未变化。模拟按键只用于仍有焦点的原控件；临时使用剪贴板时保留并发复制保护 |
 
 macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音等依赖及实机验证确定。macOS 录音需要麦克风授权，跨应用定位和写入需要辅助功能授权。首次按键如出现授权提示，完成授权后松开并重新按住快捷键。Windows 录音受麦克风隐私设置控制，普通权限进程向管理员窗口模拟输入会受系统限制。[Apple 麦克风授权](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos) · [Apple 辅助功能授权](https://support.apple.com/guide/mac-help/mh43185/mac) · [Windows 输入权限限制](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)

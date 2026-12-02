@@ -1,3 +1,4 @@
+use crate::session::Mode;
 use anyhow::{Context, Result};
 use global_hotkey::{
     hotkey::{HotKey, Modifiers},
@@ -6,55 +7,78 @@ use global_hotkey::{
 
 pub struct Shortcut {
     _registration: GlobalHotKeyManager,
+    keys: Vec<Binding>,
+}
+
+struct Binding {
+    mode: Mode,
     key: HotKey,
     hold: Hold,
 }
 
 impl Shortcut {
-    pub fn register(key: HotKey) -> Result<Self> {
+    pub fn register(keys: &[(Mode, HotKey)]) -> Result<Self> {
         let registration = GlobalHotKeyManager::new().context("创建全局快捷键管理器")?;
-        registration
-            .register(key)
-            .context("注册全局快捷键失败，请检查组合键是否已被占用")?;
+        for (_, key) in keys {
+            registration
+                .register(*key)
+                .context("注册全局快捷键失败，请检查组合键是否已被占用")?;
+        }
         Ok(Self {
             _registration: registration,
-            key,
-            hold: Hold::default(),
+            keys: keys
+                .iter()
+                .map(|&(mode, key)| Binding {
+                    mode,
+                    key,
+                    hold: Hold::default(),
+                })
+                .collect(),
         })
     }
 
     /// Called after each main-thread native event pump. Only the registered
-    /// chord is observed, and only while it is held.
-    pub fn next(&mut self) -> Option<HotKeyState> {
-        if self.hold.pending_press {
-            self.hold.pending_press = false;
-            return self.hold.press(false);
+    /// chords are observed, each with independent hold/release tracking.
+    pub fn next(&mut self) -> Option<(Mode, HotKeyState)> {
+        for binding in &mut self.keys {
+            if binding.hold.pending_press {
+                binding.hold.pending_press = false;
+                if let Some(state) = binding.hold.press(false) {
+                    return Some((binding.mode, state));
+                }
+            }
         }
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.id != self.key.id() {
-                continue;
-            }
-            let transition = match event.state {
-                HotKeyState::Pressed => self.hold.press(cfg!(windows)),
-                HotKeyState::Released => {
-                    // The Windows library posts releases from a separate polling
-                    // thread. A late release may belong to an earlier press.
-                    #[cfg(windows)]
-                    if physical_hold(self.key) == Some(true) {
-                        continue;
-                    }
-                    self.hold.release()
-                }
-            };
-            if transition.is_some() {
-                return transition;
+            if let Some(transition) = dispatch(&mut self.keys, event) {
+                return Some(transition);
             }
         }
-        if self.hold.down && physical_hold(self.key) == Some(false) {
-            return self.hold.release();
+        for binding in &mut self.keys {
+            if binding.hold.down && physical_hold(binding.key) == Some(false) {
+                if let Some(state) = binding.hold.release() {
+                    return Some((binding.mode, state));
+                }
+            }
         }
         None
     }
+}
+
+fn dispatch(keys: &mut [Binding], event: GlobalHotKeyEvent) -> Option<(Mode, HotKeyState)> {
+    let binding = keys.iter_mut().find(|b| b.key.id() == event.id)?;
+    let transition = match event.state {
+        HotKeyState::Pressed => binding.hold.press(cfg!(windows)),
+        HotKeyState::Released => {
+            // The Windows library posts releases from a separate polling
+            // thread. A late release may belong to an earlier press.
+            #[cfg(windows)]
+            if physical_hold(binding.key) == Some(true) {
+                return None;
+            }
+            binding.hold.release()
+        }
+    };
+    transition.map(|state| (binding.mode, state))
 }
 
 #[derive(Default)]
@@ -91,13 +115,13 @@ impl Hold {
 // covers keyboard-layout-specific keys (the Rust Code enum is not a VK).
 #[cfg(windows)]
 thread_local! {
-    static LAST_WINDOWS_KEY: std::cell::Cell<Option<(u32, i32)>> = const { std::cell::Cell::new(None) };
+    static WINDOWS_KEYS: std::cell::RefCell<std::collections::HashMap<u32, i32>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 #[cfg(windows)]
 pub fn observe_windows_hotkey(id: usize, lparam: isize) {
     let vk = ((lparam as usize >> 16) & 0xffff) as i32;
-    LAST_WINDOWS_KEY.set(Some((id as u32, vk)));
+    WINDOWS_KEYS.with(|keys| keys.borrow_mut().insert(id as u32, vk));
 }
 
 #[cfg(windows)]
@@ -121,8 +145,9 @@ fn physical_hold(key: HotKey) -> Option<bool> {
     {
         return Some(false);
     }
-    let (id, vk) = LAST_WINDOWS_KEY.get()?;
-    (id == key.id()).then(|| held(vk))
+    WINDOWS_KEYS
+        .with(|keys| keys.borrow().get(&key.id()).copied())
+        .map(held)
 }
 
 #[cfg(target_os = "macos")]
@@ -149,6 +174,52 @@ fn physical_hold(key: HotKey) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_hotkeys_keep_independent_modes_and_releases() {
+        let a: HotKey = "F8".parse().unwrap();
+        let b: HotKey = "F9".parse().unwrap();
+        let mut keys = vec![
+            Binding {
+                key: a,
+                mode: Mode::Transcription,
+                hold: Hold::default(),
+            },
+            Binding {
+                key: b,
+                mode: Mode::Translation,
+                hold: Hold::default(),
+            },
+        ];
+        for (key, mode, state) in [
+            (a, Mode::Transcription, HotKeyState::Pressed),
+            (b, Mode::Translation, HotKeyState::Pressed),
+            (b, Mode::Translation, HotKeyState::Released),
+            (a, Mode::Transcription, HotKeyState::Released),
+        ] {
+            assert_eq!(
+                dispatch(
+                    &mut keys,
+                    GlobalHotKeyEvent {
+                        id: key.id(),
+                        state
+                    }
+                ),
+                Some((mode, state))
+            );
+        }
+        assert!(!keys[0].hold.down && !keys[1].hold.down);
+        assert_eq!(
+            dispatch(
+                &mut keys,
+                GlobalHotKeyEvent {
+                    id: a.id(),
+                    state: HotKeyState::Released
+                }
+            ),
+            None
+        );
+    }
 
     #[test]
     fn releases_once_when_native_release_follows_early_modifier_release() {

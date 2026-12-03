@@ -61,6 +61,8 @@ cargo build --release --locked
 
 CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入的状态变化，以及错误原因，统一写入运行日志文件。首版一次处理一段听写，识别期间再次按键时，SayType 继续处理当前听写，并在日志中记录忙碌状态。回到终端按 `Ctrl+C` 退出。修改配置后重新启动即可生效。
 
+已知限制：macOS 网页 ChatGPT 切到后台后仍可能无法回填，微信一次异常文案的来源也尚未查明；相关适配暂缓。[问题现象、排查进度、本次代码变化与后续待办](docs/后台回填问题排查.md)
+
 ## 用小米 MiMo 听写（OpenRouter）
 
 SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 LocalGPT。松开快捷键后，SayType 将整段录音和转写指令发给 OpenRouter，由其路由到 `xiaomi/mimo-v2.6-flash` 的服务方，费用计入所用密钥对应的 OpenRouter 账号。[模型与价格](https://openrouter.ai/xiaomi/mimo-v2.6-flash)
@@ -170,6 +172,8 @@ macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音
 
 `cargo test --locked` 运行合成音频、讯飞鉴权与 WebSocket 回环、插件、听写流程和 CLI 静默模式测试。默认测试使用模拟音频。验证真实麦克风时，先授权，再运行 `cargo test --locked default_microphone_smoke -- --ignored`，短暂采样仅用于在内存中核验 WAV 格式。
 
-macOS 另提供 AppKit 集成测试，验证选区替换、并发复制和录音浮层；有辅助功能权限时，额外启动独立后台进程，验证文本区和单行输入框的回填、焦点保留及原控件关闭后的拒绝写入。编译命令见 [native/macos.tests.m](native/macos.tests.m)。桌面验收可在原输入框 A 开始听写，转写期间切到 B 或其他应用，确认文字写回 A，B 的内容和当前焦点不变；再关闭 A，检查日志中记录的恢复文件。
+macOS 另提供 AppKit 集成测试，验证选区替换、并发复制和录音浮层；有辅助功能权限时，额外启动独立后台进程，验证文本区和单行输入框的回填、焦点保留、延迟写入、接口成功却丢弃写入及原控件关闭后的拒绝写入。编译命令见 [native/macos.tests.m](native/macos.tests.m)。桌面验收可在原输入框 A 开始听写，转写期间切到 B 或其他应用，确认文字写回 A，B 的内容和当前焦点不变；再关闭 A，检查日志中记录的恢复文件。
+
+macOS 写入后会读回完整文本，只有与预期结果一致才确认成功。部分网页编辑器在后台可能接受辅助功能请求却不修改内容；这种情况会记录失败并保存恢复文件，不自动重复粘贴。粘贴超时未确认时，也不会立刻恢复旧剪贴板，以免延迟到达的粘贴读到旧内容；如果期间没有其他复制操作，剪贴板会保留本次转写结果。正常写入成功后仍恢复原剪贴板。
 
 Windows 的桌面集成测试可在独立测试桌面运行。`cargo test --locked isolated_focus_switch_writes_original_edit_in_same_window -- --ignored` 验证切到第二个输入框后，文字仍写入第一个输入框，并保留第二个输入框的内容和焦点。`cargo test --locked isolated_native_paste_replaces_selection_and_preserves_new_copy -- --ignored` 使用该桌面的剪贴板验证中文选区替换与恢复，请使用空的测试剪贴板。

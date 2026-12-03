@@ -12,6 +12,8 @@
 @property (copy) NSString *valueAtCapture;
 @property CFRange selectionAtCapture;
 @property BOOL hasSelectionAtCapture;
+@property (copy) NSString *insertionRoute;
+@property BOOL webField;
 @end
 @implementation STTarget
 @end
@@ -61,6 +63,16 @@ static BOOL selected_range(AXUIElementRef element, CFRange *range) {
 
 static void remember_selection(STTarget *target) {
     AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+    target.webField = NO;
+    id ancestor = target.element;
+    for (NSUInteger depth = 0; ancestor && depth < 48; depth++) {
+        AXUIElementRef node = (__bridge AXUIElementRef)ancestor;
+        if ([ax_attribute(node, kAXRoleAttribute) isEqual:@"AXWebArea"]) {
+            target.webField = YES;
+            break;
+        }
+        ancestor = ax_attribute(node, kAXParentAttribute);
+    }
     id value = ax_attribute(element, kAXValueAttribute);
     if ([value isKindOfClass:NSString.class] && [value length] <= 1024 * 1024)
         target.valueAtCapture = value;
@@ -223,6 +235,12 @@ static void restore_board(NSPasteboard *board, NSInteger owner, NSArray<NSPasteb
     if (copies.count) [board writeObjects:copies];
 }
 
+static void preserve_pending_paste(NSPasteboard *board, NSInteger owner, NSString *text) {
+    // Publish concrete data before the temporary lazy provider is released.
+    // A copy performed by the user in the meantime always takes precedence.
+    if (board.changeCount == owner) [board setString:text forType:NSPasteboardTypeString];
+}
+
 @interface STPastePayload : NSObject <NSPasteboardItemDataProvider>
 @property (copy) NSString *text;
 @property (atomic) BOOL fetched;
@@ -233,18 +251,56 @@ static void restore_board(NSPasteboard *board, NSInteger owner, NSArray<NSPasteb
 }
 @end
 
+// AX setters can acknowledge an asynchronous request without changing the editor.
+// Only the resulting text, not a moved caret or a clipboard read, confirms a write.
+static NSString *replacement_value(id before, CFRange selection, NSString *text) {
+    if (![before isKindOfClass:NSString.class] || selection.location < 0 || selection.length < 0
+        || (NSUInteger)selection.location > [before length]
+        || (NSUInteger)selection.length > [before length] - (NSUInteger)selection.location) return nil;
+    return [before stringByReplacingCharactersInRange:NSMakeRange(selection.location, selection.length)
+        withString:text];
+}
+
+static BOOL text_matches(id actual, NSString *expected, BOOL webField) {
+    if (![actual isKindOfClass:NSString.class] || !expected) return NO;
+    if ([actual isEqual:expected]) return YES;
+    // Web editors can expose their final empty paragraph as a trailing LF in
+    // AXValue, then omit that sentinel once text is entered. Compare the text
+    // modulo this one terminal marker, never strip user whitespace generally.
+    if (!webField) return NO;
+    NSString *actualText = actual;
+    if ([actualText hasSuffix:@"\n"]) actualText = [actualText substringToIndex:actualText.length - 1];
+    if ([expected hasSuffix:@"\n"]) expected = [expected substringToIndex:expected.length - 1];
+    return [actualText isEqual:expected];
+}
+
+static BOOL wait_for_value(AXUIElementRef element, NSString *expected, BOOL webField) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+    do {
+        if (text_matches(ax_attribute(element, kAXValueAttribute), expected, webField)) return YES;
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]];
+    } while (NSProcessInfo.processInfo.systemUptime < deadline);
+    return NO;
+}
+
 static const char *direct_insert(STTarget *target, NSString *text) {
     AXUIElementRef element = (__bridge AXUIElementRef)target.element;
+    target.insertionRoute = @"foreground-selected-text";
     if (!still_focused(target)) return "Focus changed before insertion";
+    CFRange range;
+    NSString *expected = selected_range(element, &range)
+        ? replacement_value(ax_attribute(element, kAXValueAttribute), range, text) : nil;
+    if (!expected) return "Cannot verify text in the original field";
     if (ax_writable(element, kAXSelectedTextAttribute)
         && AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)text) == kAXErrorSuccess)
-        return NULL;
+        return wait_for_value(element, expected, target.webField) ? NULL : "Selected-text write was not reflected in the original field";
     return "Could not use the clipboard or insert into the selected text";
 }
 
 // Address the retained accessibility element directly. Never send a paste key
 // to a background application: it may now have a different focused control.
 static const char *background_insert(STTarget *target, NSString *text) {
+    target.insertionRoute = @"background-selected-text";
     AXUIElementRef element = (__bridge AXUIElementRef)target.element;
     pid_t pid = 0;
     if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid != target.pid || !editable(element))
@@ -266,6 +322,8 @@ static const char *background_insert(STTarget *target, NSString *text) {
     }
     if (selection.location < 0 || selection.length < 0)
         return "Original text selection is unavailable";
+    NSString *updated = replacement_value(current, selection, text);
+    if (!updated) return "Cannot verify text or selection in the original field";
     BOOL canReplaceSelection = ax_writable(element, kAXSelectedTextAttribute);
     if (canReplaceSelection) {
         if (!hasSelection || selection.location != currentSelection.location
@@ -274,26 +332,28 @@ static const char *background_insert(STTarget *target, NSString *text) {
             AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute, range);
             CFRelease(range);
             canReplaceSelection = error == kAXErrorSuccess;
+            CFRange restored;
+            canReplaceSelection = canReplaceSelection && selected_range(element, &restored)
+                && restored.location == selection.location && restored.length == selection.length;
         }
     }
     if (canReplaceSelection) {
+        if (![ax_attribute(element, kAXValueAttribute) isEqual:current])
+            return "Original text changed while preparing background insertion";
         AXError error = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute, (__bridge CFStringRef)text);
-        return error == kAXErrorSuccess ? NULL : "Original text field rejected background insertion";
+        if (error != kAXErrorSuccess) return "Original text field rejected background insertion";
+        return wait_for_value(element, updated, target.webField) ? NULL : "Background selected-text write was not reflected in the original field";
     }
     // Some plain text fields expose only a writable value. Preserve both sides
     // of their selection instead of replacing the entire field with the dictation.
     if (![current isKindOfClass:NSString.class] || !ax_writable(element, kAXValueAttribute))
         return "Original text field does not support background insertion";
-    NSString *before = current;
-    if ((NSUInteger)selection.location > before.length
-        || (NSUInteger)selection.length > before.length - (NSUInteger)selection.location)
-        return "Original text selection is outside the field";
-    NSRange range = NSMakeRange((NSUInteger)selection.location, (NSUInteger)selection.length);
-    NSString *updated = [before stringByReplacingCharactersInRange:range withString:text];
-    if (![ax_attribute(element, kAXValueAttribute) isEqual:before])
+    target.insertionRoute = @"background-value";
+    if (![ax_attribute(element, kAXValueAttribute) isEqual:current])
         return "Original text changed while preparing background insertion";
     AXError error = AXUIElementSetAttributeValue(element, kAXValueAttribute, (__bridge CFStringRef)updated);
     if (error != kAXErrorSuccess) return "Original text field rejected its updated value";
+    if (!wait_for_value(element, updated, target.webField)) return "Background value write was not reflected in the original field";
     if (ax_writable(element, kAXSelectedTextRangeAttribute)) {
         CFRange caret = CFRangeMake(selection.location + (CFIndex)text.length, 0);
         AXValueRef value = AXValueCreate(kAXValueCFRangeType, &caret);
@@ -304,22 +364,14 @@ static const char *background_insert(STTarget *target, NSString *text) {
 }
 
 static BOOL wait_for_paste(STPastePayload *payload, NSPasteboard *board, NSInteger owner,
-                          AXUIElementRef element, const CFRange *before) {
+                          AXUIElementRef element, NSString *expected, BOOL webField) {
     NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
     NSTimeInterval nextCheck = start;
     while (board.changeCount == owner) {
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         if (now - start >= 1.5) break;
         if (payload.fetched && now >= nextCheck) {
-            // A clipboard history manager may request the text before the editor
-            // receives Cmd+V. Prefer the editor's own selection as confirmation.
-            if (before) {
-                CFRange after;
-                if (selected_range(element, &after)
-                    && (after.location != before->location || after.length != before->length)) return YES;
-            } else if (now - start >= 0.20) {
-                return YES;
-            }
+            if (text_matches(ax_attribute(element, kAXValueAttribute), expected, webField)) return YES;
             nextCheck = now + 0.035;
         }
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
@@ -352,6 +404,8 @@ const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
         CGEventSetFlags(down, kCGEventFlagMaskCommand);
         CGEventSetFlags(up, kCGEventFlagMaskCommand);
         const char *error = NULL;
+        BOOL restoreClipboard = YES;
+        target.insertionRoute = @"foreground-paste";
         STPastePayload *payload = [STPastePayload new];
         payload.text = text;
         NSPasteboardItem *item = [NSPasteboardItem new];
@@ -359,7 +413,11 @@ const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
         AXUIElementRef element = (__bridge AXUIElementRef)target.element;
         CFRange selection;
         BOOL hasSelection = selected_range(element, &selection);
-        if (!still_focused(target) || baseline != board.changeCount) {
+        NSString *expected = hasSelection
+            ? replacement_value(ax_attribute(element, kAXValueAttribute), selection, text) : nil;
+        if (!expected) {
+            error = "Cannot verify text or selection before paste";
+        } else if (!still_focused(target) || baseline != board.changeCount) {
             error = "Focus or clipboard changed while preparing to paste";
         } else {
             NSInteger owner = [board clearContents];
@@ -372,18 +430,34 @@ const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
                     CGEventPostToPid(target.pid, up);
                     // A fixed sleep can restore the previous contents before a slow
                     // application fetches the string. Serve the actual paste request.
-                    if (!wait_for_paste(payload, board, owner, element, hasSelection ? &selection : NULL))
-                        error = "Paste was not confirmed before the clipboard changed or timed out";
+                    if (!wait_for_paste(payload, board, owner, element, expected, target.webField)) {
+                        // A queued paste may still arrive. Restoring an old clipboard
+                        // here could make that paste insert unrelated previous text.
+                        restoreClipboard = NO;
+                        preserve_pending_paste(board, owner, text);
+                        error = "Paste unconfirmed; transcript left on clipboard unless it was changed externally";
+                    }
                 } else {
                     error = "Focus changed before paste";
                 }
             }
-            restore_board(board, owner, copies);
+            if (restoreClipboard) restore_board(board, owner, copies);
         }
         CFRelease(down);
         CFRelease(up);
         return error;
     }
+}
+
+// Borrowed until the next call on this thread; Rust copies this immediately.
+const char *st_mac_target_diagnostics(void *raw) {
+    static NSString *diagnostics;
+    STTarget *target = (__bridge STTarget *)raw;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:target.pid];
+    diagnostics = [NSString stringWithFormat:@"app=%@ role=%@ web=%d route=%@", app.bundleIdentifier ?: @"unknown",
+        ax_attribute((__bridge AXUIElementRef)target.element, kAXRoleAttribute) ?: @"unknown",
+        target.webField, target.insertionRoute ?: @"captured"];
+    return diagnostics.UTF8String;
 }
 
 static const NSUInteger STBars = 11;

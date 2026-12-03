@@ -65,6 +65,10 @@ impl Desktop for LiveDesktop {
     fn insert(&mut self, target: &Self::Target, text: &str) -> Result<()> {
         platform::insert(target, text)
     }
+    #[cfg(target_os = "macos")]
+    fn target_diagnostics(&self, target: &Self::Target) -> String {
+        platform::target_diagnostics(target)
+    }
 }
 
 fn main() -> ExitCode {

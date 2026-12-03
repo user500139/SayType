@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn st_mac_microphone_ready() -> *const c_char;
     fn st_mac_capture(target: *mut *mut c_void) -> *const c_char;
     fn st_mac_insert(target: *mut c_void, text: *const u8, length: usize) -> *const c_char;
+    fn st_mac_target_diagnostics(target: *mut c_void) -> *const c_char;
     fn st_mac_release(object: *mut c_void);
     fn st_mac_overlay_new() -> *mut c_void;
     fn st_mac_overlay_show(overlay: *mut c_void, target: *mut c_void, state: u32);
@@ -67,6 +68,12 @@ pub fn capture() -> Result<Target> {
 
 pub fn insert(target: &Target, text: &str) -> Result<()> {
     check(unsafe { st_mac_insert(target.0.as_ptr(), text.as_ptr(), text.len()) })
+}
+
+pub fn target_diagnostics(target: &Target) -> String {
+    unsafe { CStr::from_ptr(st_mac_target_diagnostics(target.0.as_ptr())) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub struct Overlay(NativeObject);

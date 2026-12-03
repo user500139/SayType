@@ -34,6 +34,9 @@ pub trait Desktop {
     fn level(&mut self, level: f32);
     fn hide(&mut self);
     fn insert(&mut self, target: &Self::Target, text: &str) -> Result<()>;
+    fn target_diagnostics(&self, _target: &Self::Target) -> String {
+        String::new()
+    }
 }
 
 enum Phase<T> {
@@ -117,6 +120,9 @@ impl<D: Desktop> Session<D> {
                 self.storage.log(&format!("输入焦点不可用: {e:#}"));
             })
             .ok();
+        if let Some(target) = &target {
+            self.log_target(target);
+        }
         self.phase = Phase::Recording {
             mode,
             target,
@@ -214,7 +220,10 @@ impl<D: Desktop> Session<D> {
                     self.storage.log(&format!("{operation}完成，结果为空"));
                     return;
                 }
-                self.storage.log(&format!("{operation}完成"));
+                self.storage.log(&format!(
+                    "{operation}完成，{} 字符",
+                    output.text.chars().count()
+                ));
                 if mode == Mode::Translation && source.is_none() {
                     // Keep the same captured target throughout both stages.
                     // The recognized source stays available if translation fails.
@@ -241,6 +250,9 @@ impl<D: Desktop> Session<D> {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("说话时未确认原输入框"))
                     .and_then(|target| self.desktop.insert(target, &output.text));
+                if let Some(target) = &target {
+                    self.log_target(target);
+                }
                 match inserted {
                     Ok(()) => self.storage.log("文字已交给目标控件"),
                     Err(reason) => self.recover(&output.text, &format!("未确认写入: {reason:#}")),
@@ -264,6 +276,13 @@ impl<D: Desktop> Session<D> {
                 .storage
                 .log(&format!("{reason}；可取回 {}", path.display())),
             Err(e) => self.storage.log(&format!("{reason}；保存结果失败: {e:#}")),
+        }
+    }
+
+    fn log_target(&mut self, target: &D::Target) {
+        let details = self.desktop.target_diagnostics(target);
+        if !details.is_empty() {
+            self.storage.log(&format!("输入目标: {details}"));
         }
     }
 }

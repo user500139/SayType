@@ -48,6 +48,11 @@ static void test_event_pump(void) {
 }
 
 static void test_clipboard(void) {
+    require(text_matches(@"测试测试", @"测试测试\n", YES), @"web editor terminal paragraph marker is not user text");
+    require(!text_matches(@"测试测试", @"测试测试\n", NO), @"native text uses exact comparison");
+    require(!text_matches(@"测试测试", @"测试\n测试", YES), @"preserve internal line breaks");
+    require(!text_matches(@"测试测试", @" 测试测试", YES), @"preserve user whitespace");
+    require(!text_matches(@"old clipboard", @"测试测试\n", YES), @"reject unrelated clipboard text");
     NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
     NSPasteboardItem *first = [NSPasteboardItem new];
     NSString *externalType = @"dev.saytype.original-format";
@@ -74,6 +79,10 @@ static void test_clipboard(void) {
     [board setString:@"new copy" forType:NSPasteboardTypeString];
     restore_board(board, owner, before);
     require([[board stringForType:NSPasteboardTypeString] isEqual:@"new copy"], @"preserve concurrent copy");
+    preserve_pending_paste(board, owner, @"late transcript");
+    require([[board stringForType:NSPasteboardTypeString] isEqual:@"new copy"], @"unconfirmed paste also preserves concurrent copy");
+    preserve_pending_paste(board, board.changeCount, @"late transcript");
+    require([[board stringForType:NSPasteboardTypeString] isEqual:@"late transcript"], @"unconfirmed paste keeps concrete transcript data");
     [board releaseGlobally];
 }
 
@@ -89,13 +98,13 @@ static void test_lazy_paste(NSString *executable) {
     reader.executableURL = [NSURL fileURLWithPath:executable];
     reader.arguments = @[@"--read-private-board", board.name];
     require([reader launchAndReturnError:nil], @"start isolated clipboard reader");
-    require(wait_for_paste(provider, board, owner, NULL, NULL), @"acknowledge request before restoring clipboard");
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 3;
     while (reader.running && NSProcessInfo.processInfo.systemUptime < deadline)
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     if (reader.running) [reader terminate];
     [reader waitUntilExit];
     require(reader.terminationStatus == 0 && provider.fetched, @"serve lazy transcript to separate process");
+    require(!wait_for_paste(provider, board, owner, NULL, nil, NO), @"clipboard fetch alone never confirms insertion");
     require(owner == board.changeCount, @"serving text preserves clipboard ownership");
     [board releaseGlobally];
 }
@@ -168,11 +177,25 @@ static void test_overlay(void) {
     st_mac_release(raw);
 }
 
+@interface STUnreliableTextView : NSTextView
+@property BOOL delayWrite;
+@end
+@implementation STUnreliableTextView
+- (void)setAccessibilitySelectedText:(NSString *)text {
+    if (self.delayWrite) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [super setAccessibilitySelectedText:text];
+        });
+    }
+    // Otherwise acknowledge the AX setter but deliberately drop the write.
+}
+@end
+
 // A separate AppKit process exposes real AX controls while remaining behind the
 // user's foreground app. No system key events or general clipboard writes occur.
 static int background_fixture(NSString *directory) {
     st_mac_init();
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 400, 260)
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 400, 460)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.title = @"SayType background insertion test";
     NSTextView *first = [[NSTextView alloc] initWithFrame:NSMakeRect(10, 150, 380, 90)];
@@ -184,9 +207,19 @@ static int background_fixture(NSString *directory) {
     NSTextField *plain = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 10, 380, 28)];
     plain.stringValue = @"XoldY";
     plain.accessibilityIdentifier = @"plain";
+    STUnreliableTextView *dropped = [[STUnreliableTextView alloc] initWithFrame:NSMakeRect(10, 260, 380, 80)];
+    dropped.string = @"before";
+    dropped.accessibilityIdentifier = @"dropped";
+    STUnreliableTextView *delayed = [[STUnreliableTextView alloc] initWithFrame:NSMakeRect(10, 350, 380, 80)];
+    delayed.string = @"before";
+    [delayed setSelectedRange:NSMakeRange(0, 0)];
+    delayed.delayWrite = YES;
+    delayed.accessibilityIdentifier = @"delayed";
     [window.contentView addSubview:first];
     [window.contentView addSubview:second];
     [window.contentView addSubview:plain];
+    [window.contentView addSubview:dropped];
+    [window.contentView addSubview:delayed];
     [window orderBack:nil];
     [window makeFirstResponder:first];
     [first setSelectedRange:NSMakeRange(1, 3)];
@@ -299,12 +332,38 @@ static void test_background_insertion(NSString *executable) {
     require(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == foreground,
         @"background insertion never activates the original app");
     require(NSPasteboard.generalPasteboard.changeCount == clipboard, @"background insertion leaves clipboard intact");
+    id dropped = find_fixture_element(app, @"dropped", 8);
+    target.element = dropped;
+    remember_selection(target);
+    error = st_mac_insert((__bridge void *)target, (const uint8_t *)"test", 4);
+    require(error != NULL, @"AX success without a text change is an insertion failure");
+    require([ax_attribute((__bridge AXUIElementRef)dropped, kAXValueAttribute) isEqual:@"before"],
+        @"unconfirmed write is not retried via a second insertion path");
+    NSPasteboard *testBoard = [NSPasteboard pasteboardWithUniqueName];
+    [testBoard setString:@"test" forType:NSPasteboardTypeString];
+    STPastePayload *fetched = [STPastePayload new];
+    fetched.fetched = YES;
+    CFRange moved = CFRangeMake(1, 0);
+    AXValueRef movedValue = AXValueCreate(kAXValueCFRangeType, &moved);
+    AXUIElementSetAttributeValue((__bridge AXUIElementRef)dropped, kAXSelectedTextRangeAttribute, movedValue);
+    CFRelease(movedValue);
+    require(!wait_for_paste(fetched, testBoard, testBoard.changeCount,
+        (__bridge AXUIElementRef)dropped, @"testbefore", NO),
+        @"clipboard fetch plus caret movement cannot confirm unchanged or unrelated text");
+    [testBoard releaseGlobally];
+    id delayed = find_fixture_element(app, @"delayed", 8);
+    target.element = delayed;
+    remember_selection(target);
+    error = st_mac_insert((__bridge void *)target, (const uint8_t *)"test", 4);
+    require(error == NULL, @"wait for asynchronous text changes before confirming insertion");
+    require([ax_attribute((__bridge AXUIElementRef)delayed, kAXValueAttribute) isEqual:@"testbefore"],
+        @"delayed insertion occurs exactly once");
     [fixture terminate];
     [fixture waitUntilExit];
     require(background_insert(target, @"gone") != NULL, @"closed target cannot accept text");
     CFRelease(app);
     [NSFileManager.defaultManager removeItemAtPath:directory error:nil];
-    puts("macOS background AX insertion, original selection, focus preservation, closed target: passed");
+    puts("macOS background AX insertion, delayed/dropped writes, clipboard/caret false confirmation, focus preservation: passed");
 }
 
 int main(int argc, const char **argv) {

@@ -7,6 +7,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) fn user_data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(env::var_os("HOME").context("缺少 HOME 环境变量")?)
+        .join("Library/Application Support");
+    #[cfg(windows)]
+    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA 环境变量")?);
+    Ok(dir)
+}
+
+pub(crate) fn user_config_dir() -> Result<PathBuf> {
+    Ok(user_data_dir()?.join("SayType"))
+}
+
 pub struct ShortcutClaim(File);
 
 impl Drop for ShortcutClaim {

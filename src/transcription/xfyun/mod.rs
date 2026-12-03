@@ -74,7 +74,7 @@ fn sign_at(creds: &Credentials, date: &str) -> Result<Url> {
 pub(crate) async fn transcribe(wav: &[u8]) -> Result<String> {
     let pcm = crate::audio::wav_pcm(wav)?;
     ensure!(!pcm.is_empty(), "WAV 缺少完整的 PCM 采样");
-    let creds = Credentials::read(&crate::config::user_config_dir()?.join("xfyun.json"))?;
+    let creds = Credentials::read(&crate::storage::user_config_dir()?.join("xfyun.json"))?;
     let mut text = String::new();
     for (index, part) in audio::segments(pcm).enumerate() {
         let segment = tokio::time::timeout(REQUEST_TIMEOUT, transport::recognize(&creds, part))
@@ -128,7 +128,9 @@ mod tests {
         let file =
             env::var_os("SAYTYPE_XFYUN_TEST_WAV").context("请指定用于在线测试的 WAV 文件")?;
         let wav = fs::read(file)?;
-        let result = crate::provider::Provider::Xfyun.transcribe(wav).await?;
+        let result = crate::transcription::Provider::Xfyun
+            .transcribe(wav)
+            .await?;
         ensure!(!result.text.trim().is_empty(), "测试音频未返回文字");
         println!("在线测试音频识别结果: {}", result.text);
         Ok(())

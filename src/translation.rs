@@ -6,16 +6,12 @@ use reqwest::{
     Client, Url,
 };
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::future::Future;
 
-use crate::{
-    llm::Llm,
-    provider::{command, Output},
+use crate::plugins::{
+    http_client_builder, llm::Llm, run_command, Output, CALL_TIMEOUT, MAX_RESPONSE,
 };
-
-const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REQUEST: usize = 64 * 1024;
-const MAX_RESPONSE: usize = 1024 * 1024;
 
 pub(crate) const DEFAULT_MODEL: &str = "upstage/solar-mini-4-5";
 
@@ -106,11 +102,7 @@ impl Translator {
             matches!(url.scheme(), "http" | "https") && url.host().is_some(),
             "需要 HTTP(S) 翻译服务地址"
         );
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(TIMEOUT)
-            .build()?;
+        let client = http_client_builder().build()?;
         Ok(Self::Http { client, url, token })
     }
 }
@@ -138,7 +130,9 @@ impl Translate for Translator {
         );
         let (body, diagnostics) = match self {
             Self::Llm(model) => {
-                let text = model.translate(input).await?;
+                let text = model
+                    .translate(input.text, input.source_language, input.target_language)
+                    .await?;
                 ensure!(!text.trim().is_empty(), "翻译服务返回空译文");
                 return Ok(Output {
                     text,
@@ -174,11 +168,12 @@ impl Translate for Translator {
                 }
                 (body, String::new())
             }
-            Self::Command { program, args } => {
-                tokio::time::timeout(TIMEOUT, command(program, args, serde_json::to_vec(input)?))
-                    .await
-                    .context("本地翻译插件调用超时")??
-            }
+            Self::Command { program, args } => tokio::time::timeout(
+                CALL_TIMEOUT,
+                run_command(program, args, serde_json::to_vec(input)?),
+            )
+            .await
+            .context("本地翻译插件调用超时")??,
         };
         #[derive(Deserialize)]
         struct Response {
@@ -197,7 +192,7 @@ impl Translate for Translator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::tests::http_fixture;
+    use crate::test_support::http_fixture;
     use serde_json::{json, Value};
 
     #[tokio::test]

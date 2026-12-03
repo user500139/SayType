@@ -5,9 +5,13 @@ fn main() {
         let info =
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native/Info.plist");
         println!("cargo:rerun-if-changed=native/Info.plist");
-        println!("cargo:rerun-if-changed=native/macos.m");
+        println!("cargo:rerun-if-changed=native/macos");
         cc::Build::new()
-            .file("native/macos.m")
+            .files([
+                "native/macos/text_input.m",
+                "native/macos/runtime.m",
+                "native/macos/overlay.m",
+            ])
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("saytype_macos");

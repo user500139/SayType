@@ -171,13 +171,20 @@ SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 
 
 ## 模块与平台适配
 
-| 模块 | 职责与首版选型 |
+一次听写从全局快捷键开始。`app` 把按下、松开事件交给 `Session`。按下时，会话启动录音并记住目标输入框；松开后，把 WAV 交给识别器。转译模式会把识别出的文字交给翻译器。两种模式都向最初捕获的目标写入，写入未确认时由会话保存恢复文本。
+
+| 改动涉及的行为 | 代码入口与职责 |
 | --- | --- |
-| 配置与 CLI | 读取 JSON，校验快捷键和插件配置，管理一次听写从录音到写入的状态 |
-| 快捷键与录音 | 用 Rust 的 `global-hotkey` 接收按下和松开事件，用 `cpal` 采集系统默认麦克风并统一音频格式。从同一录音流计算短时音量，实时驱动 macOS 和 Windows 上的录音浮层；松键后在同一浮层显示转写状态 |
-| 语音转文字 | 调用讯飞流式听写、自定义 HTTP 服务、本地程序或音频 LLM，将结果或错误交回听写流程 |
-| 文字翻译 | 独立的 `Translate` 接口和翻译协议，通过 HTTP、文本 LLM 或本地命令将原文翻译成配置的目标语言 |
-| 焦点检测与文字写入 | macOS 通过 Accessibility 保存原控件，后台回填使用可写选区或保留选区两侧内容的值更新；原控件仍有焦点时保留系统粘贴路径。Windows 使用原生编辑框句柄定向写入，其他后台控件通过 UI Automation ValuePattern 和捕获的文本选区回填，并检查原内容未变化。模拟按键只用于仍有焦点的原控件；临时使用剪贴板时保留并发复制保护 |
+| 启动与快捷键 | [main.rs](src/main.rs) 处理 CLI 参数和退出码。[app.rs](src/app.rs) 组装桌面、快捷键和会话，运行系统事件循环。[shortcut.rs](src/shortcut.rs) 将系统按键转换为转写或转译的按下、松开事件。 |
+| 听写流程与恢复 | [session.rs](src/session.rs) 管理录音、识别、翻译、写入的顺序，决定何时保留原文或译文。它通过 `Desktop` 操作当前平台。[storage.rs](src/storage.rs) 负责运行日志、恢复文件、用户目录和快捷键锁。 |
+| 配置 | [config.rs](src/config.rs) 读取配置，检查两种模式能否一起启用。[config/](src/config/) 分别解析两条链路选中的插件，保留旧配置的默认值。 |
+| 麦克风与音频格式 | [audio.rs](src/audio.rs) 管理设备线程和录音生命周期。[capture.rs](src/audio/capture.rs) 负责混音、重采样、音量与 WAV 编码；[wav.rs](src/audio/wav.rs) 校验并读取 WAV。 |
+| 识别与翻译 | [transcription.rs](src/transcription.rs) 接收 WAV，内置[讯飞适配器](src/transcription/xfyun/mod.rs)。[translation.rs](src/translation.rs) 接收文字与语言配置。两者复用 [plugins/](src/plugins/) 下的 HTTP 连接配置、LLM 客户端和本地命令执行器，各自定义 HTTP 请求和响应规则。 |
+| 平台输入与浮层 | [Windows](src/platform/windows.rs) 下的 `target` 定位输入框，`insertion` 选择写入方式，`clipboard` 保护剪贴板，`overlay` 绘制浮层。[macOS Rust 接口](src/platform/macos.rs) 调用 [Objective-C 实现](native/macos/) 中的 `runtime.m`、`text_input.m` 和 `overlay.m`。 |
+
+仓库根目录的 [plugins/](plugins/) 放供用户配置的 Python 插件示例，按标准输入输出协议作为独立进程运行。Rust 模块的测试靠近对应实现；[CLI 集成测试](tests/cli.rs) 从可执行文件入口验证配置与日志。[packaging/](packaging/) 收集二进制、示例配置、插件和许可证，供 [Release 工作流](.github/workflows/release.yml) 打包发布。
+
+桌面写入保留各平台的约束。macOS 通过辅助功能接口记住原控件并读回结果。Windows 可按原生编辑框句柄定向写入；其他后台控件通过 UI Automation 的文本选区和值接口回填。模拟按键前会再次检查焦点，临时使用剪贴板时会检查用户是否已复制新内容。
 
 macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音等依赖及实机验证确定。macOS 录音需要麦克风授权，跨应用定位和写入需要辅助功能授权。首次按键如出现授权提示，完成授权后松开并重新按住快捷键。Windows 录音受麦克风隐私设置控制，普通权限进程向管理员窗口模拟输入会受系统限制。[Apple 麦克风授权](https://developer.apple.com/documentation/bundleresources/requesting-authorization-for-media-capture-on-macos) · [Apple 辅助功能授权](https://support.apple.com/guide/mac-help/mh43185/mac) · [Windows 输入权限限制](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-sendinput)
 

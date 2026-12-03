@@ -1,6 +1,9 @@
 // Standalone AppKit integration checks. All clipboard tests use a private named pasteboard.
 // Build: clang -fobjc-arc -fblocks native/macos.tests.m -framework AppKit -framework Foundation -framework ApplicationServices -framework AVFoundation -framework Carbon -o /tmp/saytype-macos-tests
-#import "macos.m"
+#import <Carbon/Carbon.h>
+#import "macos/text_input.m"
+#import "macos/runtime.m"
+#import "macos/overlay.m"
 #include <stdio.h>
 
 static void require(BOOL ok, NSString *message) {

@@ -8,7 +8,7 @@ SayType 是面向 macOS 和 Windows 的 Rust 命令行语音输入工具。把�
 
 ## 使用预编译发行包
 
-首次安装、配置识别器和试用听写的操作见[中文使用说明](docs/使用说明.md)。
+从 [GitHub Releases](https://github.com/user500139/SayType/releases) 的 **Assets** 下载对应系统的 ZIP。首次安装、配置识别器和试用听写的操作见[中文使用说明](docs/使用说明.md)。
 
 macOS 用户选择 `macos-universal.zip` 结尾的压缩包，同一个文件支持 Apple 芯片和 Intel。Windows 10/11 x64 用户选择 `windows-x64.zip` 结尾的压缩包。完整解压到准备长期存放的文件夹，运行时无需安装 Rust。
 
@@ -20,6 +20,19 @@ macOS 用户选择 `macos-universal.zip` 结尾的压缩包，同一个文件支
 首次配置会打开当前用户的凭据文件，填入自己应用的 APPID、APIKey、APISecret 并保存。已有凭据可直接启动。使用其他识别器时，修改解压目录内的 `config.json`，设置相应插件及凭据即可。
 
 启动后保留终端窗口，切到目标输入框，按住 `Ctrl+Shift+Space` 说话，松开后等待文字写入。回到启动窗口按 `Ctrl+C` 可退出。
+
+## 自动发布
+
+维护者将 `Cargo.toml` 的 `package.version` 更新为本次版本，并运行 `cargo update --workspace` 同步 `Cargo.lock`。把版本改动提交到 `main`，在该提交上创建并推送同名的 `v` 前缀标签。例如，发布 `0.3.0` 时运行：
+
+```sh
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+GitHub Actions 校验标签与包版本，运行测试，构建 macOS 通用包和 Windows x64 包，并分别解压运行程序检查版本。两端均通过后，流程把两个 ZIP 附到该标签的 GitHub Release。带预发布标记的版本（如 `v0.3.0-beta.1`）在 GitHub 标为预发布。
+
+在 [Release 工作流](https://github.com/user500139/SayType/actions/workflows/release.yml) 的 **Run workflow** 可以手动试跑，在运行结果的 **Artifacts → release-zips** 下载两个测试包。合入 `main` 的发布流程或打包脚本改动也会触发试跑。标签发布中断时，可在原运行页面点 **Re-run failed jobs** 继续。
 
 ## 从源码构建与启动
 

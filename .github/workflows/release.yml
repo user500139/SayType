@@ -78,7 +78,7 @@ jobs:
           unzip -q "target/dist/$bundle.zip" -d "$RUNNER_TEMP"
           unzip -tq "target/dist/SayType-$VERSION-windows-x64.zip"
           binary="$RUNNER_TEMP/$bundle/say-type"
-          lipo -verify_arch arm64 x86_64 "$binary"
+          lipo "$binary" -verify_arch arm64 x86_64
           codesign --verify --strict "$binary"
           test -x "$RUNNER_TEMP/$bundle/Start.command"
           test "$("$binary" --version)" = "say-type $VERSION"

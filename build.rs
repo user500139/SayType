@@ -9,6 +9,7 @@ fn main() {
         cc::Build::new()
             .files([
                 "native/macos/text_input.m",
+                "native/macos/chrome_editor.m",
                 "native/macos/runtime.m",
                 "native/macos/overlay.m",
             ])

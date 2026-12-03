@@ -74,7 +74,7 @@ cargo build --release --locked
 
 CLI 在终端中全程静默。就绪、录音开始与结束、识别和写入的状态变化，以及错误原因，统一写入运行日志文件。首版一次处理一段听写，识别期间再次按键时，SayType 继续处理当前听写，并在日志中记录忙碌状态。回到终端按 `Ctrl+C` 退出。修改配置后重新启动即可生效。
 
-已知限制：macOS 网页 ChatGPT 切到后台后仍可能无法回填，微信一次异常文案的来源也尚未查明；相关适配暂缓。[问题现象、排查进度、本次代码变化与后续待办](docs/后台回填问题排查.md)
+在 macOS 的 Google Chrome 中，打开「显示 → 开发者 → 允许 Apple 事件中的 JavaScript」，并在系统提示时允许启动 SayType 的程序自动化控制 Chrome。此后转写或转译期间切走，SayType 可通过 Apple Events 写回原标签页的原输入框及选区，无需安装扩展。若页面已刷新、原框被替换、原稿有变动或编辑器未保留文字，结果进入 `recovered/`。[Chrome 实测与此前的微信异常记录](docs/后台回填问题排查.md)
 
 ## 用小米 MiMo 听写（OpenRouter）
 
@@ -180,7 +180,7 @@ SayType 的 `llm` 插件可以直接调用 MiMo，无需安装 Python 或启动 
 | 配置 | [config.rs](src/config.rs) 读取配置，检查两种模式能否一起启用。[config/](src/config/) 分别解析两条链路选中的插件，保留旧配置的默认值。 |
 | 麦克风与音频格式 | [audio.rs](src/audio.rs) 管理设备线程和录音生命周期。[capture.rs](src/audio/capture.rs) 负责混音、重采样、音量与 WAV 编码；[wav.rs](src/audio/wav.rs) 校验并读取 WAV。 |
 | 识别与翻译 | [transcription.rs](src/transcription.rs) 接收 WAV，内置[讯飞适配器](src/transcription/xfyun/mod.rs)。[translation.rs](src/translation.rs) 接收文字与语言配置。两者复用 [plugins/](src/plugins/) 下的 HTTP 连接配置、LLM 客户端和本地命令执行器，各自定义 HTTP 请求和响应规则。 |
-| 平台输入与浮层 | [Windows](src/platform/windows.rs) 下的 `target` 定位输入框，`insertion` 选择写入方式，`clipboard` 保护剪贴板，`overlay` 绘制浮层。[macOS Rust 接口](src/platform/macos.rs) 调用 [Objective-C 实现](native/macos/) 中的 `runtime.m`、`text_input.m` 和 `overlay.m`。 |
+| 平台输入与浮层 | [Windows](src/platform/windows.rs) 下的 `target` 定位输入框，`insertion` 选择写入方式，`clipboard` 保护剪贴板，`overlay` 绘制浮层。[macOS Rust 接口](src/platform/macos.rs) 调用 [Objective-C 实现](native/macos/) 中的运行循环、文字写入与浮层；`chrome_editor.m` 和 `chrome_editor.js` 负责 Chrome 页面定位与后台编辑。 |
 
 仓库根目录的 [plugins/](plugins/) 放供用户配置的 Python 插件示例，按标准输入输出协议作为独立进程运行。Rust 模块的测试靠近对应实现；[CLI 集成测试](tests/cli.rs) 从可执行文件入口验证配置与日志。[packaging/](packaging/) 收集二进制、示例配置、插件和许可证，供 [Release 工作流](.github/workflows/release.yml) 打包发布。
 
@@ -192,7 +192,7 @@ macOS 的目标包含 Intel 和 Apple 芯片，最低系统版本需结合录音
 
 `cargo test --locked` 运行合成音频、讯飞鉴权与 WebSocket 回环、插件、听写流程和 CLI 静默模式测试。默认测试使用模拟音频。验证真实麦克风时，先授权，再运行 `cargo test --locked default_microphone_smoke -- --ignored`，短暂采样仅用于在内存中核验 WAV 格式。
 
-macOS 另提供 AppKit 集成测试，验证选区替换、并发复制和录音浮层；有辅助功能权限时，额外启动独立后台进程，验证文本区和单行输入框的回填、焦点保留、延迟写入、接口成功却丢弃写入及原控件关闭后的拒绝写入。编译命令见 [native/macos.tests.m](native/macos.tests.m)。桌面验收可在原输入框 A 开始听写，转写期间切到 B 或其他应用，确认文字写回 A，B 的内容和当前焦点不变；再关闭 A，检查日志中记录的恢复文件。
+macOS 另提供 AppKit 集成测试，验证选区替换、并发复制和录音浮层；有辅助功能权限时，额外启动独立后台进程，验证文本区和单行输入框的回填、焦点保留、延迟写入、接口成功却丢弃写入及原控件关闭后的拒绝写入。编译命令见 [native/macos.tests.m](native/macos.tests.m)。另有[真实 Chrome 集成测试](native/macos.chrome.tests.m)，编译运行命令见文件头，运行时会创建临时测试窗口并切换前台应用。桌面验收可在原输入框 A 开始听写，转写期间切到 B 或其他应用，确认文字写回 A，B 的内容和当前焦点不变；再关闭 A，检查日志中记录的恢复文件。
 
 macOS 写入后会读回完整文本，只有与预期结果一致才确认成功。部分网页编辑器在后台可能接受辅助功能请求却不修改内容；这种情况会记录失败并保存恢复文件，不自动重复粘贴。粘贴超时未确认时，也不会立刻恢复旧剪贴板，以免延迟到达的粘贴读到旧内容；如果期间没有其他复制操作，剪贴板会保留本次转写结果。正常写入成功后仍恢复原剪贴板。
 

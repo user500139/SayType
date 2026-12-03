@@ -8,7 +8,7 @@ unsafe extern "C" {
     fn st_mac_init() -> *const c_char;
     fn st_mac_pump();
     fn st_mac_microphone_ready() -> *const c_char;
-    fn st_mac_capture(target: *mut *mut c_void) -> *const c_char;
+    fn st_mac_capture(target: *mut *mut c_void, chrome_script: *const c_char) -> *const c_char;
     fn st_mac_insert(target: *mut c_void, text: *const u8, length: usize) -> *const c_char;
     fn st_mac_target_diagnostics(target: *mut c_void) -> *const c_char;
     fn st_mac_release(object: *mut c_void);
@@ -60,7 +60,8 @@ pub struct Target(NativeObject);
 
 pub fn capture() -> Result<Target> {
     let mut raw = ptr::null_mut();
-    check(unsafe { st_mac_capture(&mut raw) })?;
+    let chrome_editor = concat!(include_str!("../../native/macos/chrome_editor.js"), "\0");
+    check(unsafe { st_mac_capture(&mut raw, chrome_editor.as_ptr().cast()) })?;
     Ok(Target(NativeObject(NonNull::new(raw).ok_or_else(
         || anyhow!("Cannot identify the focused control"),
     )?)))

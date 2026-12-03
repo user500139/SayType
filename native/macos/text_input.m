@@ -1,10 +1,13 @@
 #import "desktop.h"
+#import "chrome_editor.h"
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 
 // AppKit calls and the lifetime of these objects are confined to the CLI's main thread.
 @interface STTarget : NSObject
 @property (strong) id element;
+@property (strong) STChromeEditor *chromeEditor;
+@property (copy) NSString *chromeStatus;
 @property pid_t pid;
 @property (strong) NSScreen *screen;
 @property (copy) NSString *valueAtCapture;
@@ -109,39 +112,72 @@ static NSScreen *screen_for_rect(NSRect frame) {
     return best;
 }
 
+static NSScreen *screen_for_element(AXUIElementRef element) {
+    if (!element) return nil;
+    NSScreen *screen = screen_for_rect(element_frame(element));
+    if (!screen) {
+        id window = ax_attribute(element, kAXWindowAttribute);
+        if (window) screen = screen_for_rect(element_frame((__bridge AXUIElementRef)window));
+    }
+    return screen;
+}
+
 NSScreen *st_mac_target_screen(void *raw) {
     return ((__bridge STTarget *)raw).screen;
 }
 
-const char *st_mac_capture(void **out) {
+static const char *capture_ax(STTarget *target) {
+    id focused = focused_element();
+    if (!focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID())
+        return "Cannot identify the focused control";
+    AXUIElementRef element = (__bridge AXUIElementRef)focused;
+    AXUIElementSetMessagingTimeout(element, 0.25f);
+    if (!editable(element)) return "Focused control does not expose text editing";
+    pid_t pid = 0;
+    if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 0)
+        return "Cannot identify the focused application";
+    target.element = focused;
+    target.pid = pid;
+    remember_selection(target);
+    target.screen = screen_for_element(element);
+    return NULL;
+}
+
+const char *st_mac_capture(void **out, const char *chromeScript) {
     @autoreleasepool {
         *out = NULL;
-        if (!AXIsProcessTrusted()) {
-            // Request only on a user's first dictation gesture, not on every poll.
-            static dispatch_once_t permissionRequest;
-            dispatch_once(&permissionRequest, ^{
-                NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-                AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
-            });
-            return "Accessibility permission required in Privacy & Security";
-        }
-        id focused = focused_element();
-        if (!focused || CFGetTypeID((__bridge CFTypeRef)focused) != AXUIElementGetTypeID())
-            return "Cannot identify the focused control";
-        AXUIElementRef element = (__bridge AXUIElementRef)focused;
-        AXUIElementSetMessagingTimeout(element, 0.25f);
-        if (!editable(element)) return "Focused control does not expose text editing";
-        pid_t pid = 0;
-        if (AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 0)
-            return "Cannot identify the focused application";
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         STTarget *target = [STTarget new];
-        target.element = focused;
-        target.pid = pid;
-        remember_selection(target);
-        target.screen = screen_for_rect(element_frame(element));
-        if (!target.screen) {
-            id window = ax_attribute(element, kAXWindowAttribute);
-            if (window) target.screen = screen_for_rect(element_frame((__bridge AXUIElementRef)window));
+        BOOL trusted = AXIsProcessTrusted();
+        if ([front.bundleIdentifier isEqual:@"com.google.Chrome"]) {
+            NSString *status = nil;
+            target.chromeEditor = [STChromeEditor captureInProcess:front.processIdentifier script:chromeScript status:&status];
+            target.chromeStatus = status;
+            if (target.chromeEditor) {
+                // Preserve the native paste path when both Chrome and AX still
+                // identify the same active editor at delivery time.
+                if (trusted && (capture_ax(target) || target.pid != front.processIdentifier || !target.webField))
+                    target.element = nil;
+                target.pid = front.processIdentifier;
+                target.webField = YES;
+                *out = (void *)CFBridgingRetain(target);
+                return NULL;
+            }
+            if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != front.processIdentifier)
+                return "Focus changed while capturing the Chrome editor";
+        }
+        const char *error = trusted ? capture_ax(target) : "Accessibility permission required in Privacy & Security";
+        if (!error && [front.bundleIdentifier isEqual:@"com.google.Chrome"] && target.pid != front.processIdentifier)
+            return "Focused application changed while capturing the original field";
+        if (error) {
+            if (!trusted) {
+                static dispatch_once_t permissionRequest;
+                dispatch_once(&permissionRequest, ^{
+                    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+                    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+                });
+            }
+            return error;
         }
         *out = (void *)CFBridgingRetain(target);
         return NULL;
@@ -149,7 +185,7 @@ const char *st_mac_capture(void **out) {
 }
 
 static BOOL still_focused(STTarget *target) {
-    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != target.pid) return NO;
+    if (!target.element || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != target.pid) return NO;
     id current = focused_element();
     if (!current || !CFEqual((__bridge CFTypeRef)current, (__bridge CFTypeRef)target.element)) return NO;
     return editable((__bridge AXUIElementRef)current);
@@ -327,7 +363,14 @@ const char *st_mac_insert(void *raw, const uint8_t *utf8, size_t length) {
         STTarget *target = (__bridge STTarget *)raw;
         NSString *text = [[NSString alloc] initWithBytes:utf8 length:length encoding:NSUTF8StringEncoding];
         if (!text) return "Invalid UTF-8 text";
-        if (!still_focused(target)) return background_insert(target, text);
+        // Chrome can briefly report the old AX focus after the page has moved
+        // to another field. Confirm focus in the page before using native paste.
+        BOOL focused = still_focused(target);
+        if (target.chromeEditor && !(focused && target.chromeEditor.isFocused)) {
+            target.insertionRoute = @"chrome-apple-events";
+            return [target.chromeEditor insertText:text];
+        }
+        if (!focused) return background_insert(target, text);
         if (@available(macOS 10.15, *)) {
             if (!CGPreflightPostEventAccess()) return direct_insert(target, text);
         }
@@ -397,8 +440,8 @@ const char *st_mac_target_diagnostics(void *raw) {
     static NSString *diagnostics;
     STTarget *target = (__bridge STTarget *)raw;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:target.pid];
-    diagnostics = [NSString stringWithFormat:@"app=%@ role=%@ web=%d route=%@", app.bundleIdentifier ?: @"unknown",
-        ax_attribute((__bridge AXUIElementRef)target.element, kAXRoleAttribute) ?: @"unknown",
-        target.webField, target.insertionRoute ?: @"captured"];
+    diagnostics = [NSString stringWithFormat:@"app=%@ role=%@ web=%d route=%@ chrome=%@", app.bundleIdentifier ?: @"unknown",
+        target.chromeEditor ? @"web-editor" : (ax_attribute((__bridge AXUIElementRef)target.element, kAXRoleAttribute) ?: @"unknown"),
+        target.webField, target.insertionRoute ?: @"captured", target.chromeStatus ?: @"n/a"];
     return diagnostics.UTF8String;
 }

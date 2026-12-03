@@ -3,5 +3,6 @@
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>dev.saytype.cli</string>
   <key>CFBundleName</key><string>SayType</string>
+  <key>NSAppleEventsUsageDescription</key><string>SayType writes your dictation back to the Chrome editor where you started it.</string>
   <key>NSMicrophoneUsageDescription</key><string>SayType records dictation while you hold the configured shortcut.</string>
 </dict></plist>

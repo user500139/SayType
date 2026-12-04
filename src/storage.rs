@@ -1,10 +1,12 @@
+mod logs;
+
 use anyhow::{Context, Result};
 use std::{
     env,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 pub(crate) fn user_data_dir() -> Result<PathBuf> {
@@ -29,9 +31,10 @@ impl Drop for ShortcutClaim {
     }
 }
 
+#[derive(Clone)]
 pub struct Storage {
     dir: PathBuf,
-    log: File,
+    cleanup_day: u64,
 }
 
 impl Storage {
@@ -47,18 +50,13 @@ impl Storage {
 
     pub fn at(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let log = options.open(dir.join("say-type.log"))?;
-        Ok(Self {
+        let now = SystemTime::now();
+        let storage = Self {
             dir: dir.to_owned(),
-            log,
-        })
+            cleanup_day: logs::day_number(now),
+        };
+        storage.maintain(now)?;
+        Ok(storage)
     }
 
     // Carbon permits multiple registrants for some system hotkeys. Keep one SayType
@@ -75,30 +73,32 @@ impl Storage {
         Ok(ShortcutClaim(lock))
     }
 
-    pub fn duplicate(&self) -> Result<Self> {
-        Ok(Self {
-            dir: self.dir.clone(),
-            log: self.log.try_clone()?,
-        })
+    fn maintain(&self, now: SystemTime) -> Result<()> {
+        if let Err(error) = logs::maintain(&self.dir, now) {
+            // A recovery file may be in use. Keep dictation available whenever
+            // we can still write diagnostics, and retry on the next sweep.
+            logs::append(&self.dir, &format!("日志清理失败: {error}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn maintain_if_due(&mut self, now: SystemTime) {
+        let day = logs::day_number(now);
+        if self.cleanup_day != day {
+            self.cleanup_day = day;
+            let _ = self.maintain(now);
+        }
     }
 
     pub fn log(&mut self, event: &str) {
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let event = event.replace(['\r', '\n'], " ");
-        let _ = writeln!(
-            self.log,
-            "{}.{:03} {event}",
-            time.as_secs(),
-            time.subsec_millis()
-        );
+        let _ = logs::append(&self.dir, event);
     }
 
     pub fn recover(&mut self, text: &str) -> Result<PathBuf> {
         let dir = self.dir.join("recovered");
         fs::create_dir_all(&dir)?;
         let mut file = tempfile::Builder::new()
+            .rand_bytes(logs::RECOVERY_ID_LEN)
             .prefix("dictation-")
             .suffix(".txt")
             .tempfile_in(dir)?;

@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 impl Microphone for audio::Recorder {
@@ -76,7 +76,7 @@ pub(crate) fn run(config: config::Config, storage: &mut Storage) -> Result<()> {
     let mut shortcut = shortcut::Shortcut::register(&keys)?;
     let mut session = Session::new(
         LiveDesktop(overlay),
-        storage.duplicate()?,
+        storage.clone(),
         config.provider,
         config.translation.map(|c| c.service),
     )?;
@@ -90,6 +90,7 @@ pub(crate) fn run(config: config::Config, storage: &mut Storage) -> Result<()> {
             }
         }
         session.tick();
+        storage.maintain_if_due(SystemTime::now());
         std::thread::sleep(Duration::from_millis(12));
     }
     drop(session);

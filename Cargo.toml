@@ -1,6 +1,6 @@
 [package]
 name = "say-type"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Push-to-talk dictation for macOS and Windows"
 
@@ -21,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "io-util", "net"] }
+chrono = { version = "0.4.42", default-features = false, features = ["std"] }
 
 [build-dependencies]
 cc = "1"
